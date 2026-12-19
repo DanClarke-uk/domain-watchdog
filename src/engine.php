@@ -1,0 +1,758 @@
+<?php
+declare(strict_types=1);
+
+function getDb(): PDO
+{
+    $db = new PDO("sqlite:/var/www/data/watchdog.sqlite");
+    $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+    $db->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
+    $db->exec("PRAGMA busy_timeout = 5000;");
+
+    $db->exec("
+        CREATE TABLE IF NOT EXISTS domains (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            domain TEXT UNIQUE NOT NULL,
+            dkim_selector TEXT DEFAULT 'default',
+            status TEXT DEFAULT 'pending',
+            baseline_json TEXT,
+            latest_json TEXT,
+            last_checked DATETIME
+        );
+        CREATE TABLE IF NOT EXISTS alerts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            domain_id INTEGER NOT NULL,
+            diff_summary TEXT NOT NULL,
+            acknowledged INTEGER DEFAULT 0,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(domain_id) REFERENCES domains(id) ON DELETE CASCADE
+        );
+    ");
+    return $db;
+}
+
+function gatherState(string $domain, string $dkimSelector): array
+{
+    $ua = "Mozilla/5.0 (compatible; DomainWatchdog/2.0)";
+
+    // 1. DNS & Email Security Records
+    $dns = [];
+    $types = [
+        "A" => DNS_A,
+        "AAAA" => DNS_AAAA,
+        "MX" => DNS_MX,
+        "NS" => DNS_NS,
+        "CAA" => DNS_CAA,
+    ];
+    foreach ($types as $name => $type) {
+        $res = @dns_get_record($domain, $type) ?: [];
+        foreach ($res as &$r) {
+            unset($r["ttl"]);
+        }
+        sort($res);
+        $dns[$name] = $res;
+    }
+
+    // DNSSEC (DS record check via DNS_ANY or raw query fallback)
+    $ds = defined("DNS_DS") ? (@dns_get_record($domain, DNS_DS) ?: []) : [];
+    foreach ($ds as &$r) {
+        unset($r["ttl"]);
+    }
+    $dns["DNSSEC_DS"] = $ds;
+
+    // TXT-based Email Security
+    $txt = @dns_get_record($domain, DNS_TXT) ?: [];
+    $dns["SPF"] = array_values(
+        array_filter(
+            array_column($txt, "txt"),
+            fn($t) => str_starts_with(strtolower($t), "v=spf1"),
+        ),
+    );
+    $dns["DMARC"] = array_column(
+        @dns_get_record("_dmarc.$domain", DNS_TXT) ?: [],
+        "txt",
+    );
+    $dns["DKIM"] = array_column(
+        @dns_get_record("{$dkimSelector}._domainkey.$domain", DNS_TXT) ?: [],
+        "txt",
+    );
+    $dns["MTA_STS"] = array_column(
+        @dns_get_record("_mta-sts.$domain", DNS_TXT) ?: [],
+        "txt",
+    );
+    $dns["TLS_RPT"] = array_column(
+        @dns_get_record("_smtp._tls.$domain", DNS_TXT) ?: [],
+        "txt",
+    );
+    $dns["BIMI"] = array_column(
+        @dns_get_record("default._bimi.$domain", DNS_TXT) ?: [],
+        "txt",
+    );
+
+    // 2. SSL / TLS Details
+    $context = stream_context_create([
+        "ssl" => ["capture_peer_cert" => true, "verify_peer" => false],
+    ]);
+    $client = @stream_socket_client(
+        "ssl://{$domain}:443",
+        $errno,
+        $errstr,
+        8,
+        STREAM_CLIENT_CONNECT,
+        $context,
+    );
+    if ($client) {
+        $params = stream_context_get_params($client);
+        $meta = stream_get_meta_data($client);
+        $cert = openssl_x509_parse(
+            $params["options"]["ssl"]["peer_certificate"],
+        );
+        fclose($client);
+
+        $validToTs = $cert["validTo_time_t"] ?? 0;
+        $daysLeft = $validToTs ? (int) floor(($validToTs - time()) / 86400) : 0;
+
+        $ssl = [
+            "issuer" => $cert["issuer"]["O"] ?? "Unknown",
+            "valid_from" => date("Y-m-d", $cert["validFrom_time_t"]),
+            "valid_to" => date("Y-m-d", $validToTs),
+            "days_left" => $daysLeft,
+            "tls_protocol" => $meta["crypto"]["protocol"] ?? "Unknown",
+            "cipher" => $meta["crypto"]["cipher_name"] ?? "Unknown",
+        ];
+    } else {
+        $ssl = ["error" => "SSL Failed: $errstr"];
+    }
+
+    // 3. HTTP -> HTTPS Redirect Check
+    $chHttp = curl_init("http://$domain");
+    curl_setopt_array($chHttp, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_HEADER => true,
+        CURLOPT_NOBODY => true,
+        CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_USERAGENT => $ua,
+        CURLOPT_TIMEOUT => 6,
+    ]);
+    curl_exec($chHttp);
+    $httpCode = curl_getinfo($chHttp, CURLINFO_HTTP_CODE);
+    $httpRedirect = curl_getinfo($chHttp, CURLINFO_REDIRECT_URL);
+    curl_close($chHttp);
+
+    // 4. HTTPS Web Headers & Security
+    $ch = curl_init("https://$domain");
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_HEADER => true,
+        CURLOPT_NOBODY => true,
+        CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_USERAGENT => $ua,
+        CURLOPT_TIMEOUT => 8,
+    ]);
+    $response = curl_exec($ch);
+    $httpsCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $httpsRedirect = curl_getinfo($ch, CURLINFO_REDIRECT_URL);
+    curl_close($ch);
+
+    $headers = [];
+    if ($response !== false) {
+        $watch = [
+            "server",
+            "strict-transport-security",
+            "content-security-policy",
+            "x-frame-options",
+            "x-content-type-options",
+            "referrer-policy",
+            "permissions-policy",
+            "location",
+        ];
+        foreach (explode("\r\n", $response) as $line) {
+            if (str_contains($line, ":")) {
+                [$k, $v] = explode(":", $line, 2);
+                $lk = strtolower(trim($k));
+                if (in_array($lk, $watch, true)) {
+                    $val = trim($v);
+                    if ($lk === "content-security-policy") {
+                        $val = preg_replace(
+                            "/'nonce-[A-Za-z0-9+\/=_-]+'/",
+                            "'nonce-DYNAMIC'",
+                            $val,
+                        );
+                    }
+                    $headers[$lk] = $val;
+                }
+            }
+        }
+        ksort($headers);
+    }
+
+    // 5. Check /.well-known/security.txt
+    $chSec = curl_init("https://$domain/.well-known/security.txt");
+    curl_setopt_array($chSec, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_NOBODY => true,
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_USERAGENT => $ua,
+        CURLOPT_TIMEOUT => 5,
+    ]);
+    curl_exec($chSec);
+    $secTxtCode = curl_getinfo($chSec, CURLINFO_HTTP_CODE);
+    curl_close($chSec);
+
+    return [
+        "dns" => $dns,
+        "ssl" => $ssl,
+        "web" => [
+            "http_status" => $httpCode,
+            "http_redirect" => $httpRedirect,
+            "status_code" => $httpsCode,
+            "redirect" => $httpsRedirect,
+            "security_txt" => $secTxtCode === 200,
+            "headers" => $headers,
+        ],
+    ];
+}
+
+function evaluateDomainHealth(array $state, string $domain = ""): array
+{
+    $checks = [];
+    $earned = 0;
+    $max = 0;
+
+    $addCheck = function (
+        string $category,
+        string $name,
+        string $status,
+        int $points,
+        int $maxPoints,
+        string $value,
+        string $recommendation = "",
+    ) use (&$checks, &$earned, &$max) {
+        $earned += $points;
+        $max += $maxPoints;
+        $checks[] = [
+            "category" => $category,
+            "name" => $name,
+            "status" => $status, // pass, warn, fail
+            "points" => $points,
+            "max_points" => $maxPoints,
+            "value" => $value,
+            "recommendation" => $recommendation,
+        ];
+    };
+
+    $dns = $state["dns"] ?? [];
+    $ssl = $state["ssl"] ?? [];
+    $web = $state["web"] ?? [];
+    $hdrs = $web["headers"] ?? [];
+
+    // --- EMAIL SECURITY ---
+    $spf = $dns["SPF"][0] ?? "";
+    if ($spf && str_contains($spf, "-all")) {
+        $addCheck("Email Security", "SPF Record", "pass", 10, 10, $spf);
+    } elseif ($spf) {
+        $addCheck(
+            "Email Security",
+            "SPF Record",
+            "warn",
+            6,
+            10,
+            $spf,
+            "Change softfail (~all) or neutral (?all) to strict fail (-all) once all legitimate mail senders are included.",
+        );
+    } else {
+        $addCheck(
+            "Email Security",
+            "SPF Record",
+            "fail",
+            0,
+            10,
+            "Missing",
+            'Add a TXT record starting with "v=spf1 ... -all" to authorize legitimate sending servers.',
+        );
+    }
+
+    $dmarc = $dns["DMARC"][0] ?? "";
+    if ($dmarc && str_contains($dmarc, "p=reject")) {
+        $addCheck("Email Security", "DMARC Policy", "pass", 10, 10, $dmarc);
+    } elseif ($dmarc && str_contains($dmarc, "p=quarantine")) {
+        $addCheck(
+            "Email Security",
+            "DMARC Policy",
+            "warn",
+            7,
+            10,
+            $dmarc,
+            "Upgrade DMARC policy from p=quarantine to p=reject for maximum anti-spoofing protection.",
+        );
+    } elseif ($dmarc) {
+        $addCheck(
+            "Email Security",
+            "DMARC Policy",
+            "warn",
+            4,
+            10,
+            $dmarc,
+            "Your DMARC record is in monitoring mode (p=none). Move to p=quarantine or p=reject to block spoofed emails.",
+        );
+    } else {
+        $addCheck(
+            "Email Security",
+            "DMARC Policy",
+            "fail",
+            0,
+            10,
+            "Missing",
+            'Publish a _dmarc TXT record (e.g., "v=DMARC1; p=reject; rua=mailto:dmarc@' .
+                ($domain ?: "yourdomain.com") .
+                '").',
+        );
+    }
+
+    if (!empty($dns["DKIM"])) {
+        $addCheck(
+            "Email Security",
+            "DKIM Public Key",
+            "pass",
+            7,
+            7,
+            "Configured",
+        );
+    } else {
+        $addCheck(
+            "Email Security",
+            "DKIM Public Key",
+            "fail",
+            0,
+            7,
+            "Not found for selector",
+            "Verify your DKIM selector in settings or publish a DKIM TXT record at <selector>._domainkey.",
+        );
+    }
+
+    if (!empty($dns["MTA_STS"])) {
+        $addCheck(
+            "Email Security",
+            "MTA-STS Policy",
+            "pass",
+            4,
+            4,
+            $dns["MTA_STS"][0],
+        );
+    } else {
+        $addCheck(
+            "Email Security",
+            "MTA-STS Policy",
+            "warn",
+            0,
+            4,
+            "Missing",
+            "Add a _mta-sts TXT record and host a policy file to enforce encrypted TLS delivery for incoming email.",
+        );
+    }
+
+    if (!empty($dns["TLS_RPT"])) {
+        $addCheck(
+            "Email Security",
+            "SMTP TLS Reporting",
+            "pass",
+            4,
+            4,
+            $dns["TLS_RPT"][0],
+        );
+    } else {
+        $addCheck(
+            "Email Security",
+            "SMTP TLS Reporting",
+            "warn",
+            0,
+            4,
+            "Missing",
+            "Add a _smtp._tls TXT record (v=TLSRPTv1; rua=mailto:...) to receive reports on email encryption failures.",
+        );
+    }
+
+    // --- SSL / TLS ---
+    if (!empty($ssl["error"])) {
+        $addCheck(
+            "SSL / TLS",
+            "HTTPS Certificate",
+            "fail",
+            0,
+            15,
+            $ssl["error"],
+            'Ensure port 443 is open and a valid TLS certificate (e.g., Let\'s Encrypt) is installed.',
+        );
+        $addCheck(
+            "SSL / TLS",
+            "TLS Protocol Version",
+            "fail",
+            0,
+            10,
+            "Unavailable",
+            "Fix HTTPS connectivity first.",
+        );
+    } else {
+        $days = $ssl["days_left"] ?? 0;
+        if ($days > 30) {
+            $addCheck(
+                "SSL / TLS",
+                "Certificate Validity",
+                "pass",
+                15,
+                15,
+                "Valid ({$days} days left, expires {$ssl["valid_to"]})",
+            );
+        } elseif ($days > 14) {
+            $addCheck(
+                "SSL / TLS",
+                "Certificate Validity",
+                "warn",
+                8,
+                15,
+                "Expiring soon ({$days} days left)",
+                "Check your auto-renewal cron/Certbot configuration to ensure timely renewal.",
+            );
+        } else {
+            $addCheck(
+                "SSL / TLS",
+                "Certificate Validity",
+                "fail",
+                0,
+                15,
+                "Critical: {$days} days left",
+                "Renew your SSL certificate immediately to avoid browser security warnings.",
+            );
+        }
+        $proto = $ssl["tls_protocol"] ?? "";
+        if (str_contains($proto, "1.3") || str_contains($proto, "1.2")) {
+            $addCheck(
+                "SSL / TLS",
+                "TLS Protocol Version",
+                "pass",
+                10,
+                10,
+                "$proto ({$ssl["cipher"]})",
+            );
+        } else {
+            $addCheck(
+                "SSL / TLS",
+                "TLS Protocol Version",
+                "fail",
+                0,
+                10,
+                $proto ?: "Legacy/Unknown",
+                "Disable TLS 1.0/1.1 on your web server and enforce TLS 1.2 and TLS 1.3.",
+            );
+        }
+    }
+    // --- DNS INFRASTRUCTURE ---
+    $nsCount = count($dns["NS"] ?? []);
+    if ($nsCount >= 2) {
+        $addCheck(
+            "DNS Infrastructure",
+            "Nameserver Redundancy",
+            "pass",
+            8,
+            8,
+            "$nsCount nameservers active",
+        );
+    } else {
+        $addCheck(
+            "DNS Infrastructure",
+            "Nameserver Redundancy",
+            "fail",
+            0,
+            8,
+            "$nsCount nameserver",
+            "Configure at least two geographically redundant nameservers.",
+        );
+    }
+    if (!empty($dns["CAA"])) {
+        $addCheck(
+            "DNS Infrastructure",
+            "CAA Records",
+            "pass",
+            6,
+            6,
+            count($dns["CAA"]) . " rule(s) defined",
+        );
+    } else {
+        $addCheck(
+            "DNS Infrastructure",
+            "CAA Records",
+            "warn",
+            0,
+            6,
+            "Missing",
+            "Add CAA DNS records to restrict which Certificate Authorities can issue SSL certificates for your domain.",
+        );
+    }
+    if (!empty($dns["DNSSEC_DS"])) {
+        $addCheck(
+            "DNS Infrastructure",
+            "DNSSEC Signing",
+            "pass",
+            6,
+            6,
+            "Signed (DS record present)",
+        );
+    } else {
+        $addCheck(
+            "DNS Infrastructure",
+            "DNSSEC Signing",
+            "warn",
+            0,
+            6,
+            "Not detected",
+            "Enable DNSSEC at your DNS provider and registrar to prevent DNS spoofing and cache poisoning.",
+        );
+    }
+    // --- WEB & HTTP SECURITY ---
+    $httpCode = $web["http_status"] ?? 0;
+    $httpRedir = $web["http_redirect"] ?? "";
+    if (
+        in_array($httpCode, [301, 302, 307, 308], true) &&
+        str_starts_with(strtolower($httpRedir), "https://")
+    ) {
+        $addCheck(
+            "Web & Headers",
+            "HTTP → HTTPS Redirect",
+            "pass",
+            5,
+            5,
+            "Redirects ($httpCode)",
+        );
+    } else {
+        $addCheck(
+            "Web & Headers",
+            "HTTP → HTTPS Redirect",
+            "warn",
+            0,
+            5,
+            "Status $httpCode",
+            "Configure port 80 to issue a 301 permanent redirect to HTTPS.",
+        );
+    }
+    if (!empty($hdrs["strict-transport-security"])) {
+        $addCheck(
+            "Web & Headers",
+            "HSTS (Strict-Transport-Security)",
+            "pass",
+            4,
+            4,
+            $hdrs["strict-transport-security"],
+        );
+    } else {
+        $addCheck(
+            "Web & Headers",
+            "HSTS (Strict-Transport-Security)",
+            "warn",
+            0,
+            4,
+            "Missing",
+            'Add "Strict-Transport-Security: max-age=31536000; includeSubDomains" to prevent protocol downgrade attacks.',
+        );
+    }
+    if (!empty($hdrs["content-security-policy"])) {
+        $addCheck(
+            "Web & Headers",
+            "Content-Security-Policy (CSP)",
+            "pass",
+            4,
+            4,
+            "Present",
+        );
+    } else {
+        $addCheck(
+            "Web & Headers",
+            "Content-Security-Policy (CSP)",
+            "warn",
+            0,
+            4,
+            "Missing",
+            "Define a Content-Security-Policy header to mitigate Cross-Site Scripting (XSS) and unauthorized script injection.",
+        );
+    }
+    if (
+        !empty($hdrs["x-frame-options"]) ||
+        str_contains($hdrs["content-security-policy"] ?? "", "frame-ancestors")
+    ) {
+        $addCheck(
+            "Web & Headers",
+            "Clickjacking Protection",
+            "pass",
+            3,
+            3,
+            $hdrs["x-frame-options"] ?? "CSP frame-ancestors",
+        );
+    } else {
+        $addCheck(
+            "Web & Headers",
+            "Clickjacking Protection",
+            "warn",
+            0,
+            3,
+            "Missing",
+            'Set "X-Frame-Options: SAMEORIGIN" or CSP "frame-ancestors" to stop your site from being embedded in malicious iframes.',
+        );
+    }
+    if (!empty($hdrs["x-content-type-options"])) {
+        $addCheck(
+            "Web & Headers",
+            "X-Content-Type-Options",
+            "pass",
+            2,
+            2,
+            $hdrs["x-content-type-options"],
+        );
+    } else {
+        $addCheck(
+            "Web & Headers",
+            "X-Content-Type-Options",
+            "warn",
+            0,
+            2,
+            "Missing",
+            'Set "X-Content-Type-Options: nosniff" to prevent browsers from MIME-sniffing responses.',
+        );
+    }
+    if (
+        !empty($hdrs["referrer-policy"]) &&
+        !empty($hdrs["permissions-policy"])
+    ) {
+        $addCheck(
+            "Web & Headers",
+            "Referrer & Permissions Policy",
+            "pass",
+            2,
+            2,
+            "Both configured",
+        );
+    } else {
+        $missing = [];
+        if (empty($hdrs["referrer-policy"])) {
+            $missing[] = "Referrer-Policy";
+        }
+        if (empty($hdrs["permissions-policy"])) {
+            $missing[] = "Permissions-Policy";
+        }
+        $addCheck(
+            "Web & Headers",
+            "Referrer & Permissions Policy",
+            "warn",
+            0,
+            2,
+            "Missing: " . implode(", ", $missing),
+            "Add Referrer-Policy and Permissions-Policy headers to control referrer leakage and browser API access.",
+        );
+    }
+    $score = $max > 0 ? (int) round(($earned / $max) * 100) : 0;
+    $grade = match (true) {
+        $score >= 90 => "A",
+        $score >= 80 => "B",
+        $score >= 70 => "C",
+        $score >= 60 => "D",
+        default => "F",
+    };
+    return [
+        "score" => $score,
+        "grade" => $grade,
+        "earned" => $earned,
+        "max" => $max,
+        "checks" => $checks,
+    ];
+}
+function findDifferences(array $old, array $new, string $path = ""): array
+{
+    // Ignore volatile fields like days_left in baseline diffing so daily countdowns don't trigger alerts
+    unset($old["ssl"]["days_left"], $new["ssl"]["days_left"]);
+    $diffs = [];
+    foreach (
+        array_unique(array_merge(array_keys($old), array_keys($new)))
+        as $key
+    ) {
+        $curr = $path ? "$path -> $key" : (string) $key;
+        if (!array_key_exists($key, $old)) {
+            $diffs[] = "[ADDED] $curr: " . json_encode($new[$key]);
+        } elseif (!array_key_exists($key, $new)) {
+            $diffs[] = "[REMOVED] $curr: " . json_encode($old[$key]);
+        } elseif (is_array($old[$key]) && is_array($new[$key])) {
+            $diffs = array_merge(
+                $diffs,
+                findDifferences($old[$key], $new[$key], $curr),
+            );
+        } elseif ($old[$key] !== $new[$key]) {
+            $diffs[] =
+                "[CHANGED] $curr:\n  Old: " .
+                json_encode($old[$key]) .
+                "\n  New: " .
+                json_encode($new[$key]);
+        }
+    }
+    return $diffs;
+}
+function sendMailgunAlert(string $domain, string $report): void
+{
+    $apiKey = getenv("MAILGUN_API_KEY");
+    $mgDomain = getenv("MAILGUN_DOMAIN");
+    $to = getenv("ALERT_TO_EMAIL");
+    if (!$apiKey || !$mgDomain || !$to) {
+        return;
+    }
+    $baseUrl =
+        getenv("MAILGUN_REGION") === "eu" ? "mailgun.net" : "mailgun.net";
+    $ch = curl_init("$baseUrl/$mgDomain/messages");
+    curl_setopt_array($ch, [
+        CURLOPT_USERPWD => "api:$apiKey",
+        CURLOPT_POST => true,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_POSTFIELDS => [
+            "from" => "Domain Watchdog <watchdog@$mgDomain>",
+            "to" => $to,
+            "subject" => "[ALERT] Configuration change detected on $domain",
+            "text" => "Changes detected for $domain:\n\n$report\n\nLog in to your dashboard to acknowledge and update the baseline.",
+        ],
+    ]);
+    curl_exec($ch);
+    curl_close($ch);
+}
+function runCheckForDomain(PDO $db, int $domainId): void
+{
+    $stmt = $db->prepare("SELECT * FROM domains WHERE id = ?");
+    $stmt->execute([$domainId]);
+    $row = $stmt->fetch();
+    if (!$row) {
+        return;
+    }
+    $current = gatherState($row["domain"], $row["dkim_selector"]);
+    $currentJson = json_encode($current, JSON_PRETTY_PRINT);
+    if (empty($row["baseline_json"])) {
+        $upd = $db->prepare(
+            "UPDATE domains SET baseline_json = ?, latest_json = ?, status = 'ok', last_checked = CURRENT_TIMESTAMP WHERE id = ?",
+        );
+        $upd->execute([$currentJson, $currentJson, $domainId]);
+        return;
+    }
+    $baseline = json_decode($row["baseline_json"], true);
+    $diffs = findDifferences($baseline, $current);
+    if (!empty($diffs)) {
+        $report = implode("\n\n", $diffs);
+        $db->prepare(
+            "UPDATE domains SET latest_json = ?, status = 'changed', last_checked = CURRENT_TIMESTAMP WHERE id = ?",
+        )->execute([$currentJson, $domainId]);
+        $lastAlert = $db->prepare(
+            "SELECT diff_summary FROM alerts WHERE domain_id = ? AND acknowledged = 0 ORDER BY id DESC LIMIT 1",
+        );
+        $lastAlert->execute([$domainId]);
+        if ($lastAlert->fetchColumn() !== $report) {
+            $db->prepare(
+                "INSERT INTO alerts (domain_id, diff_summary) VALUES (?, ?)",
+            )->execute([$domainId, $report]);
+            sendMailgunAlert($row["domain"], $report);
+        }
+    } else {
+        $db->prepare(
+            "UPDATE domains SET latest_json = ?, status = 'ok', last_checked = CURRENT_TIMESTAMP WHERE id = ?",
+        )->execute([$currentJson, $domainId]);
+    }
+}
