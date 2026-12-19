@@ -3,8 +3,10 @@ services:
     image: php:8.3-apache
     container_name: watchdog_web
     volumes:
-      - /opt/watchdog/src:/var/www/html
-      - /opt/watchdog/data:/var/www/data
+      - ./src:/var/www/html
+      - ./data:/var/www/data
+    ports:
+      - 8081:80
     environment:
       - MAILGUN_API_KEY=${MAILGUN_API_KEY}
       - MAILGUN_DOMAIN=https://mg.domain.com
