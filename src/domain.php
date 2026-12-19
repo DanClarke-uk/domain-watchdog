@@ -1,38 +1,66 @@
 <?php
+session_start();
 require_once __DIR__ . '/engine.php';
-$db = getDb();
 
-$id = (int)($_GET['id'] ?? 0);
+$db = getDb();
+$id = filter_input(INPUT_GET, 'id', FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) ?? 0;
+
+if (empty($_SESSION['csrf_token'])) {
+    $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && $id > 0) {
+    $token = $_POST['csrf_token'] ?? '';
+    if (!is_string($token) || !hash_equals($_SESSION['csrf_token'], $token)) {
+        http_response_code(403);
+        exit('Invalid CSRF token');
+    }
+
     $action = $_POST['action'] ?? '';
     if ($action === 'check') {
         runCheckForDomain($db, $id);
     } elseif ($action === 'approve_baseline') {
-        $db->prepare("UPDATE domains SET baseline_json = latest_json, status = 'ok' WHERE id = ?")->execute([$id]);
-        $db->prepare("UPDATE alerts SET acknowledged = 1 WHERE domain_id = ?")->execute([$id]);
+        $db->beginTransaction();
+        try {
+            $db->prepare("UPDATE domains SET baseline_json = latest_json, status = 'ok' WHERE id = ?")->execute([$id]);
+            $db->prepare("UPDATE alerts SET acknowledged = 1 WHERE domain_id = ?")->execute([$id]);
+            $db->commit();
+        } catch (Throwable $e) {
+            $db->rollBack();
+            throw $e;
+        }
+    } elseif ($action === 'update_selector') {
+        $selector = trim((string)($_POST['dkim_selector'] ?? ''));
+        $validSelector = preg_match('/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/i', $selector) === 1;
+        if ($selector !== '' && strlen($selector) <= 255 && $validSelector) {
+            $db->prepare("UPDATE domains SET dkim_selector = ? WHERE id = ?")->execute([$selector, $id]);
+        }
     }
-    header("Location: /domain.php?id=$id");
+
+    header("Location: /domain.php?id=" . $id, true, 303);
     exit;
 }
 
 $stmt = $db->prepare("SELECT * FROM domains WHERE id = ?");
 $stmt->execute([$id]);
 $domain = $stmt->fetch();
-
 if (!$domain) {
-    header("Location: /");
+    header("Location: /", true, 303);
     exit;
 }
 
 $latest = json_decode($domain['latest_json'] ?? '{}', true);
-$audit = evaluateDomainHealth($latest, $domain['domain']);
-
-// Group checks by category
-$grouped = [];
-foreach ($audit['checks'] as $c) {
-    $grouped[$c['category']][] = $c;
+if (!is_array($latest)) {
+    $latest = [];
 }
 
+$audit = evaluateDomainHealth($latest, $domain['domain']);
+$grouped = [];
+foreach ($audit['checks'] ?? [] as $c) {
+    $grouped[$c['category'] ?? 'General'][] = $c;
+}
+
+$score = max(0, min(100, (float)($audit['score'] ?? 0)));
 $gradeColors = [
     'A' => 'text-emerald-400 border-emerald-500 bg-emerald-950/50',
     'B' => 'text-lime-400 border-lime-500 bg-lime-950/50',
@@ -40,7 +68,7 @@ $gradeColors = [
     'D' => 'text-orange-400 border-orange-500 bg-orange-950/50',
     'F' => 'text-red-400 border-red-500 bg-red-950/50',
 ];
-$badgeStyle = $gradeColors[$audit['grade']] ?? $gradeColors['F'];
+$badgeStyle = $gradeColors[$audit['grade'] ?? 'F'] ?? $gradeColors['F'];
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -52,7 +80,6 @@ $badgeStyle = $gradeColors[$audit['grade']] ?? $gradeColors['F'];
 </head>
 <body class="bg-slate-900 text-slate-100 min-h-screen p-6">
 <div class="max-w-5xl mx-auto space-y-8">
-
     <!-- Top Breadcrumb & Actions -->
     <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 border-b border-slate-800 pb-6">
         <div>
@@ -81,6 +108,27 @@ $badgeStyle = $gradeColors[$audit['grade']] ?? $gradeColors['F'];
         </div>
     </div>
 
+    <!-- DKIM Selector Update Form -->
+    <div class="bg-slate-800/40 border border-slate-800 rounded-xl p-6">
+        <h2 class="text-lg font-semibold text-white mb-4">Update DKIM Selector</h2>
+        <form method="POST" class="flex flex-col sm:flex-row gap-4">
+            <input type="hidden" name="action" value="update_selector">
+            <input
+                type="text"
+                name="dkim_selector"
+                value="<?= htmlspecialchars($domain['dkim_selector']) ?>"
+                placeholder="Enter new DKIM selector"
+                class="flex-1 bg-slate-800 border border-slate-700 rounded px-4 py-2 text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
+            >
+            <button
+                type="submit"
+                class="bg-blue-600 hover:bg-blue-500 text-white px-6 py-2 rounded font-medium transition-colors"
+            >
+                Update Selector
+            </button>
+        </form>
+    </div>
+
     <!-- Score Summary Card -->
     <div class="bg-slate-800/40 border border-slate-800 rounded-xl p-6 flex flex-col sm:flex-row items-center gap-6">
         <div class="w-24 h-24 rounded-2xl border-2 flex flex-col items-center justify-center shrink-0 <?= $badgeStyle ?>">
@@ -98,7 +146,6 @@ $badgeStyle = $gradeColors[$audit['grade']] ?? $gradeColors['F'];
             </div>
         </div>
     </div>
-
     <!-- Category Breakdowns & Recommendations -->
     <?php foreach ($grouped as $category => $items): ?>
     <div class="bg-slate-800/40 border border-slate-800 rounded-xl overflow-hidden">
@@ -122,11 +169,9 @@ $badgeStyle = $gradeColors[$audit['grade']] ?? $gradeColors['F'];
                         <?php endif; ?>
                         <span class="font-medium text-white"><?= htmlspecialchars($check['name']) ?></span>
                     </div>
-
                     <p class="text-xs font-mono text-slate-300 bg-black/30 px-2.5 py-1.5 rounded break-all">
                         <?= htmlspecialchars($check['value']) ?>
                     </p>
-
                     <?php if (!empty($check['recommendation'])): ?>
                     <div class="text-xs text-amber-300/90 bg-amber-950/30 border border-amber-900/50 rounded px-3 py-2 mt-2">
                         <strong>Recommendation:</strong> <?= htmlspecialchars($check['recommendation']) ?>
@@ -141,7 +186,6 @@ $badgeStyle = $gradeColors[$audit['grade']] ?? $gradeColors['F'];
         </div>
     </div>
     <?php endforeach; ?>
-
     <!-- Raw State Collapsible -->
     <details class="bg-slate-800/30 border border-slate-800 rounded-xl p-4">
         <summary class="cursor-pointer text-sm font-medium text-slate-300 hover:text-white">
@@ -149,7 +193,6 @@ $badgeStyle = $gradeColors[$audit['grade']] ?? $gradeColors['F'];
         </summary>
         <pre class="mt-4 text-xs bg-black/50 p-4 rounded overflow-auto max-h-96 text-emerald-300"><?= htmlspecialchars($domain['latest_json'] ?? '{}') ?></pre>
     </details>
-
 </div>
 </body>
 </html>
