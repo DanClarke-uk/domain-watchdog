@@ -114,6 +114,7 @@ $badgeStyle = $gradeColors[$audit['grade'] ?? 'F'] ?? $gradeColors['F'];
     <div class="bg-slate-800/40 border border-slate-800 rounded-xl p-6">
         <h2 class="text-lg font-semibold text-white mb-4">Update DKIM Selector</h2>
         <form method="POST" class="flex flex-col sm:flex-row gap-4">
+            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8') ?>">
             <input type="hidden" name="action" value="update_selector">
             <input
                 type="text"

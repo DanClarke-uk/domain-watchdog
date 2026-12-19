@@ -33,6 +33,39 @@ function getDb(): PDO
     return $db;
 }
 
+function countSpfLookups(string $domain, int $depth = 0): int
+{
+    if ($depth > 10) {
+        return 11; // Short-circuit once over the RFC 7208 limit
+    }
+    $txt = @dns_get_record($domain, DNS_TXT) ?: [];
+    $spf = '';
+    foreach ($txt as $r) {
+        if (isset($r['txt']) && str_starts_with(strtolower($r['txt']), 'v=spf1')) {
+            $spf = $r['txt'];
+            break;
+        }
+    }
+    if ($spf === '') {
+        return 0;
+    }
+
+    $lookups = 0;
+    foreach (preg_split('/\s+/', trim($spf)) as $part) {
+        $mech = ltrim(strtolower($part), '+-~?');
+        if (preg_match('/^(include|redirect)[:=](.+)$/', $mech, $m)) {
+            $lookups += 1 + countSpfLookups($m[2], $depth + 1);
+        } elseif (preg_match('/^(a|mx|ptr|exists)(:|\/|$)/', $mech)) {
+            $lookups += 1;
+        }
+        if ($lookups > 10) {
+            return $lookups;
+        }
+    }
+    return $lookups;
+}
+
+
 function gatherState(PDO $db, string $domain, string $dkimSelector, int $domainId): array
 {
     $ua = "Mozilla/5.0 (compatible; DomainWatchdog/2.0)";
@@ -70,6 +103,9 @@ function gatherState(PDO $db, string $domain, string $dkimSelector, int $domainI
             fn($t) => str_starts_with(strtolower($t), "v=spf1"),
         ),
     );
+
+    $dns["SPF_LOOKUPS"] = !empty($dns["SPF"]) ? countSpfLookups($domain) : 0;
+
     $dns["DMARC"] = array_column(
         @dns_get_record("_dmarc.$domain", DNS_TXT) ?: [],
         "txt",
@@ -206,6 +242,15 @@ function gatherState(PDO $db, string $domain, string $dkimSelector, int $domainI
         CURLOPT_TIMEOUT => 5,
     ]);
 
+    $chRdap = curl_init("https://rdap.org/domain/" . urlencode($domain));
+    curl_setopt_array($chRdap, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_USERAGENT => $ua,
+        CURLOPT_TIMEOUT => 6,
+    ]);
+    curl_multi_add_handle($mh, $chRdap);
+
     curl_multi_add_handle($mh, $chHttp);
     curl_multi_add_handle($mh, $chHttps);
     curl_multi_add_handle($mh, $chSec);
@@ -228,6 +273,29 @@ function gatherState(PDO $db, string $domain, string $dkimSelector, int $domainI
 
     // Extract security.txt status
     $secTxtCode = curl_getinfo($chSec, CURLINFO_HTTP_CODE);
+
+    $rdapRaw = curl_multi_getcontent($chRdap);
+    $rdapCode = curl_getinfo($chRdap, CURLINFO_HTTP_CODE);
+
+    $registration = [];
+    if ($rdapCode === 200 && $rdapRaw) {
+        $rdap = json_decode($rdapRaw, true);
+        foreach ($rdap['events'] ?? [] as $ev) {
+            if (($ev['eventAction'] ?? '') === 'expiration' && !empty($ev['eventDate'])) {
+                $expTs = strtotime($ev['eventDate']);
+                if ($expTs) {
+                    $registration = [
+                        'expires_at' => date('Y-m-d', $expTs),
+                        'days_left' => (int) floor(($expTs - time()) / 86400),
+                    ];
+                }
+                break;
+            }
+        }
+    }
+
+    curl_multi_remove_handle($mh, $chRdap);
+    curl_close($chRdap);
 
     // Clean up multi handles
     foreach ([$chHttp, $chHttps, $chSec] as $ch) {
@@ -283,6 +351,7 @@ function gatherState(PDO $db, string $domain, string $dkimSelector, int $domainI
     return [
         "dns" => $dns,
         "ssl" => $ssl,
+        "registration" => $registration,
         "web" => [
             "http_status" => $httpCode,
             "http_redirect" => $httpRedirect,
@@ -450,6 +519,115 @@ function evaluateDomainHealth(array $state, string $domain = ""): array
             4,
             "Missing",
             "Add a _smtp._tls TXT record (v=TLSRPTv1; rua=mailto:...) to receive reports on email encryption failures.",
+        );
+    }
+
+    // --- EMAIL SECURITY: SPF 10-Lookup Check ---
+    $spfLookups = $dns["SPF_LOOKUPS"] ?? 0;
+    if (!empty($dns["SPF"])) {
+        if ($spfLookups <= 10) {
+            $addCheck("Email Security", "SPF DNS Lookup Limit", "pass", 4, 4, "$spfLookups / 10 lookups used");
+        } else {
+            $addCheck(
+                "Email Security",
+                "SPF DNS Lookup Limit",
+                "fail",
+                0,
+                4,
+                "Exceeded ($spfLookups+ / 10 max)",
+                "Flatten your SPF record or remove unused include: mechanisms; exceeding 10 DNS lookups causes a permanent SPF PermError."
+            );
+        }
+    }
+
+    // --- DOMAIN REGISTRATION (RDAP) ---
+    $reg = $state["registration"] ?? [];
+    if (!empty($reg["expires_at"])) {
+        $regDays = $reg["days_left"] ?? 0;
+        if ($regDays > 60) {
+            $addCheck("DNS Infrastructure", "Domain Registration", "pass", 6, 6, "Valid ({$regDays} days left, expires {$reg['expires_at']})");
+        } elseif ($regDays > 21) {
+            $addCheck(
+                "DNS Infrastructure",
+                "Domain Registration",
+                "warn",
+                3,
+                6,
+                "Expiring soon ({$regDays} days left, {$reg['expires_at']})",
+                "Verify auto-renewal is enabled at your domain registrar."
+            );
+        } else {
+            $addCheck(
+                "DNS Infrastructure",
+                "Domain Registration",
+                "fail",
+                0,
+                6,
+                "Critical: {$regDays} days left ({$reg['expires_at']})",
+                "Renew your domain registration immediately to prevent domain expiration and hijacking."
+            );
+        }
+    }
+
+    // --- WEB & HEADERS: Improved HSTS + security.txt + Server Header ---
+    // (Replace your existing HSTS check with this stronger version)
+    $hsts = $hdrs["strict-transport-security"] ?? "";
+    if ($hsts !== "") {
+        preg_match('/max-age=(\d+)/i', $hsts, $m);
+        $maxAge = (int) ($m[1] ?? 0);
+        if ($maxAge >= 31536000) {
+            $addCheck("Web & Headers", "HSTS (Strict-Transport-Security)", "pass", 4, 4, $hsts);
+        } else {
+            $addCheck(
+                "Web & Headers",
+                "HSTS (Strict-Transport-Security)",
+                "warn",
+                2,
+                4,
+                $hsts,
+                "Increase HSTS max-age to at least 31536000 seconds (1 year) for full protection."
+            );
+        }
+    } else {
+        $addCheck(
+            "Web & Headers",
+            "HSTS (Strict-Transport-Security)",
+            "warn",
+            0,
+            4,
+            "Missing",
+            'Add "Strict-Transport-Security: max-age=31536000; includeSubDomains" to prevent protocol downgrade attacks.'
+        );
+    }
+
+    // security.txt (already fetched in gatherState)
+    if (!empty($web["security_txt"])) {
+        $addCheck("Web & Headers", "security.txt (RFC 9116)", "pass", 2, 2, "Present (/.well-known/security.txt)");
+    } else {
+        $addCheck(
+            "Web & Headers",
+            "security.txt (RFC 9116)",
+            "warn",
+            0,
+            2,
+            "Missing",
+            "Publish a /.well-known/security.txt file with security contact details so researchers can report vulnerabilities."
+        );
+    }
+
+    // Server version disclosure (already fetched in $hdrs["server"])
+    $serverHdr = $hdrs["server"] ?? "";
+    if ($serverHdr === "" || !preg_match('/\/\d+\.\d+/', $serverHdr)) {
+        $addCheck("Web & Headers", "Server Banner Disclosure", "pass", 2, 2, $serverHdr !== "" ? $serverHdr : "Hidden");
+    } else {
+        $addCheck(
+            "Web & Headers",
+            "Server Banner Disclosure",
+            "warn",
+            0,
+            2,
+            $serverHdr,
+            "Hide exact web server version numbers (e.g., set 'server_tokens off;' in Nginx or 'ServerTokens Prod' in Apache)."
         );
     }
 
@@ -747,7 +925,12 @@ function evaluateDomainHealth(array $state, string $domain = ""): array
 function findDifferences(array $old, array $new, string $path = ""): array
 {
     // Ignore volatile fields like days_left in baseline diffing so daily countdowns don't trigger alerts
-    unset($old["ssl"]["days_left"], $new["ssl"]["days_left"]);
+    unset(
+        $old["ssl"]["days_left"],
+        $new["ssl"]["days_left"],
+        $old["registration"]["days_left"],
+        $new["registration"]["days_left"]
+    );
     $diffs = [];
     foreach (
         array_unique(array_merge(array_keys($old), array_keys($new)))
