@@ -33,7 +33,7 @@ function getDb(): PDO
     return $db;
 }
 
-function gatherState(string $domain, string $dkimSelector): array
+function gatherState(PDO $db, string $domain, string $dkimSelector, int $domainId): array
 {
     $ua = "Mozilla/5.0 (compatible; DomainWatchdog/2.0)";
 
@@ -74,10 +74,57 @@ function gatherState(string $domain, string $dkimSelector): array
         @dns_get_record("_dmarc.$domain", DNS_TXT) ?: [],
         "txt",
     );
-    $dns["DKIM"] = array_column(
-        @dns_get_record("{$dkimSelector}._domainkey.$domain", DNS_TXT) ?: [],
-        "txt",
-    );
+    $fetchDkim = function (string $selector) use ($domain): array {
+        // Query TXT and CNAME in a single call
+        $records = @dns_get_record("{$selector}._domainkey.$domain", DNS_TXT | DNS_CNAME) ?: [];
+        $found = [];
+        foreach ($records as $r) {
+            if (($r["type"] ?? "") === "TXT" && !empty($r["txt"])) {
+                $found[] = $r["txt"];
+            } elseif (($r["type"] ?? "") === "CNAME" && !empty($r["target"])) {
+                $found[] = "CNAME -> " . $r["target"];
+            }
+        }
+        return $found;
+    };
+
+    $dns["DKIM"] = $fetchDkim($dkimSelector);
+
+    // Only auto-discover if using the default placeholder selector
+    if (empty($dns["DKIM"]) && ($dkimSelector === "default" || $dkimSelector === "")) {
+        // Prioritize selectors based on detected MX records to find a match on the 1st try
+        $mxTargets = strtolower(implode(" ", array_column($dns["MX"], "target")));
+        $priority = [];
+        if (str_contains($mxTargets, "google")) $priority[] = "google";
+        if (str_contains($mxTargets, "outlook")) $priority[] = "selector1";
+        if (str_contains($mxTargets, "mailgun")) array_push($priority, "pdk1", "k1", "smtp", "mg");
+        if (str_contains($mxTargets, "zoho")) array_push($priority, "zoho", "zmail");
+        if (str_contains($mxTargets, "protonmail")) $priority[] = "protonmail";
+
+        $commonSelectors = array_unique(array_merge($priority, [
+            "google", "selector1", "selector2",           // Workspace & M365
+            "pdk1", "pdk2", "smtp", "mg",                 // Mailgun
+            "k1", "k2", "k3", "mte1", "mte2",             // Mailchimp / Mandrill
+            "s1", "s2", "hs1", "hs2",                     // SendGrid / HubSpot / Salesforce
+            "brevo1", "brevo2", "mail",                   // Brevo
+            "zoho", "zmail", "protonmail", "sig1",        // Zoho / Proton / iCloud
+            "dkim", "privateemail", "purelymail1"         // Generic / Hosting
+        ]));
+
+        foreach ($commonSelectors as $testDkim) {
+            if ($testDkim === $dkimSelector) {
+                continue;
+            }
+            $found = $fetchDkim($testDkim);
+            if (!empty($found)) {
+                $dns["DKIM"] = $found;
+                $db->prepare("UPDATE domains SET dkim_selector = ? WHERE id = ?")
+                    ->execute([$testDkim, $domainId]);
+                break;
+            }
+        }
+    }
+
     $dns["MTA_STS"] = array_column(
         @dns_get_record("_mta-sts.$domain", DNS_TXT) ?: [],
         "txt",
@@ -127,6 +174,9 @@ function gatherState(string $domain, string $dkimSelector): array
     }
 
     // 3. HTTP -> HTTPS Redirect Check
+    // 3, 4 & 5. Parallel HTTP, HTTPS, and security.txt Checks
+    $mh = curl_multi_init();
+
     $chHttp = curl_init("http://$domain");
     curl_setopt_array($chHttp, [
         CURLOPT_RETURNTRANSFER => true,
@@ -136,13 +186,9 @@ function gatherState(string $domain, string $dkimSelector): array
         CURLOPT_USERAGENT => $ua,
         CURLOPT_TIMEOUT => 6,
     ]);
-    curl_exec($chHttp);
-    $httpCode = curl_getinfo($chHttp, CURLINFO_HTTP_CODE);
-    $httpRedirect = curl_getinfo($chHttp, CURLINFO_REDIRECT_URL);
 
-    // 4. HTTPS Web Headers & Security
-    $ch = curl_init("https://$domain");
-    curl_setopt_array($ch, [
+    $chHttps = curl_init("https://$domain");
+    curl_setopt_array($chHttps, [
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_HEADER => true,
         CURLOPT_NOBODY => true,
@@ -150,12 +196,48 @@ function gatherState(string $domain, string $dkimSelector): array
         CURLOPT_USERAGENT => $ua,
         CURLOPT_TIMEOUT => 8,
     ]);
-    $response = curl_exec($ch);
-    $httpsCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $httpsRedirect = curl_getinfo($ch, CURLINFO_REDIRECT_URL);
+
+    $chSec = curl_init("https://$domain/.well-known/security.txt");
+    curl_setopt_array($chSec, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_NOBODY => true,
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_USERAGENT => $ua,
+        CURLOPT_TIMEOUT => 5,
+    ]);
+
+    curl_multi_add_handle($mh, $chHttp);
+    curl_multi_add_handle($mh, $chHttps);
+    curl_multi_add_handle($mh, $chSec);
+
+    do {
+        $status = curl_multi_exec($mh, $active);
+        if ($active) {
+            curl_multi_select($mh);
+        }
+    } while ($active && $status === CURLM_OK);
+
+    // Extract HTTP redirect results
+    $httpCode = curl_getinfo($chHttp, CURLINFO_HTTP_CODE);
+    $httpRedirect = curl_getinfo($chHttp, CURLINFO_REDIRECT_URL);
+
+    // Extract HTTPS headers & status
+    $response = curl_multi_getcontent($chHttps);
+    $httpsCode = curl_getinfo($chHttps, CURLINFO_HTTP_CODE);
+    $httpsRedirect = curl_getinfo($chHttps, CURLINFO_REDIRECT_URL);
+
+    // Extract security.txt status
+    $secTxtCode = curl_getinfo($chSec, CURLINFO_HTTP_CODE);
+
+    // Clean up multi handles
+    foreach ([$chHttp, $chHttps, $chSec] as $ch) {
+        curl_multi_remove_handle($mh, $ch);
+        curl_close($ch);
+    }
+    curl_multi_close($mh);
 
     $headers = [];
-    if ($response !== false) {
+    if ($response !== false && $response !== "") {
         $watch = [
             "server",
             "strict-transport-security",
@@ -699,8 +781,9 @@ function sendMailgunAlert(string $domain, string $report): void
     if (!$apiKey || !$mgDomain || !$to) {
         return;
     }
-    $baseUrl =
-        getenv("MAILGUN_REGION") === "eu" ? "mailgun.net" : "mailgun.net";
+    $baseUrl = getenv("MAILGUN_REGION") === "eu"
+        ? "https://api.eu.mailgun.net/"
+        : "https://api.mailgun.net/";
     $ch = curl_init("$baseUrl/$mgDomain/messages");
     curl_setopt_array($ch, [
         CURLOPT_USERPWD => "api:$apiKey",
@@ -723,7 +806,7 @@ function runCheckForDomain(PDO $db, int $domainId): void
     if (!$row) {
         return;
     }
-    $current = gatherState($row["domain"], $row["dkim_selector"]);
+    $current = gatherState($db, $row["domain"], $row["dkim_selector"], $domainId);
     $currentJson = json_encode($current, JSON_PRETTY_PRINT);
     if (empty($row["baseline_json"])) {
         $upd = $db->prepare(
