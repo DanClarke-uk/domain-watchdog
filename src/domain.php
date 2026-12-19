@@ -1,0 +1,155 @@
+<?php
+require_once __DIR__ . '/engine.php';
+$db = getDb();
+
+$id = (int)($_GET['id'] ?? 0);
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && $id > 0) {
+    $action = $_POST['action'] ?? '';
+    if ($action === 'check') {
+        runCheckForDomain($db, $id);
+    } elseif ($action === 'approve_baseline') {
+        $db->prepare("UPDATE domains SET baseline_json = latest_json, status = 'ok' WHERE id = ?")->execute([$id]);
+        $db->prepare("UPDATE alerts SET acknowledged = 1 WHERE domain_id = ?")->execute([$id]);
+    }
+    header("Location: /domain.php?id=$id");
+    exit;
+}
+
+$stmt = $db->prepare("SELECT * FROM domains WHERE id = ?");
+$stmt->execute([$id]);
+$domain = $stmt->fetch();
+
+if (!$domain) {
+    header("Location: /");
+    exit;
+}
+
+$latest = json_decode($domain['latest_json'] ?? '{}', true);
+$audit = evaluateDomainHealth($latest, $domain['domain']);
+
+// Group checks by category
+$grouped = [];
+foreach ($audit['checks'] as $c) {
+    $grouped[$c['category']][] = $c;
+}
+
+$gradeColors = [
+    'A' => 'text-emerald-400 border-emerald-500 bg-emerald-950/50',
+    'B' => 'text-lime-400 border-lime-500 bg-lime-950/50',
+    'C' => 'text-amber-400 border-amber-500 bg-amber-950/50',
+    'D' => 'text-orange-400 border-orange-500 bg-orange-950/50',
+    'F' => 'text-red-400 border-red-500 bg-red-950/50',
+];
+$badgeStyle = $gradeColors[$audit['grade']] ?? $gradeColors['F'];
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title><?= htmlspecialchars($domain['domain']) ?> — Security Audit</title>
+    <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+</head>
+<body class="bg-slate-900 text-slate-100 min-h-screen p-6">
+<div class="max-w-5xl mx-auto space-y-8">
+
+    <!-- Top Breadcrumb & Actions -->
+    <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 border-b border-slate-800 pb-6">
+        <div>
+            <a href="/" class="text-xs text-blue-400 hover:underline">&larr; Back to Dashboard</a>
+            <h1 class="text-2xl font-bold text-white mt-1"><?= htmlspecialchars($domain['domain']) ?></h1>
+            <p class="text-xs text-slate-400">
+                DKIM Selector: <span class="text-slate-200"><?= htmlspecialchars($domain['dkim_selector']) ?></span> &bull;
+                Last Checked: <span class="text-slate-200"><?= $domain['last_checked'] ?? 'Never' ?> UTC</span>
+            </p>
+        </div>
+        <div class="flex gap-2">
+            <?php if ($domain['status'] === 'changed'): ?>
+            <form method="POST">
+                <input type="hidden" name="action" value="approve_baseline">
+                <button class="bg-red-700 hover:bg-red-600 text-white px-4 py-2 rounded text-sm font-medium">
+                    Approve New Baseline
+                </button>
+            </form>
+            <?php endif; ?>
+            <form method="POST">
+                <input type="hidden" name="action" value="check">
+                <button class="bg-blue-600 hover:bg-blue-500 text-white px-4 py-2 rounded text-sm font-medium">
+                    Run Check Now
+                </button>
+            </form>
+        </div>
+    </div>
+
+    <!-- Score Summary Card -->
+    <div class="bg-slate-800/40 border border-slate-800 rounded-xl p-6 flex flex-col sm:flex-row items-center gap-6">
+        <div class="w-24 h-24 rounded-2xl border-2 flex flex-col items-center justify-center shrink-0 <?= $badgeStyle ?>">
+            <span class="text-4xl font-extrabold"><?= $audit['grade'] ?></span>
+            <span class="text-xs font-semibold"><?= $audit['score'] ?>/100</span>
+        </div>
+        <div class="space-y-2 text-center sm:text-left flex-1">
+            <h2 class="text-lg font-semibold text-white">Security & Configuration Posture</h2>
+            <p class="text-sm text-slate-400">
+                Scored <strong class="text-white"><?= $audit['earned'] ?></strong> out of <strong class="text-white"><?= $audit['max'] ?></strong> possible points across DNS, SSL/TLS, Email Authentication, and Web Security Headers.
+            </p>
+            <div class="w-full bg-slate-800 h-2.5 rounded-full overflow-hidden mt-2">
+                <div class="h-full <?= $audit['score'] >= 80 ? 'bg-emerald-500' : ($audit['score'] >= 60 ? 'bg-amber-500' : 'bg-red-500') ?>"
+                     style="width: <?= $audit['score'] ?>%"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Category Breakdowns & Recommendations -->
+    <?php foreach ($grouped as $category => $items): ?>
+    <div class="bg-slate-800/40 border border-slate-800 rounded-xl overflow-hidden">
+        <div class="bg-slate-800/80 px-5 py-3 border-b border-slate-800 flex justify-between items-center">
+            <h3 class="font-semibold text-white text-sm uppercase tracking-wider"><?= htmlspecialchars($category) ?></h3>
+            <span class="text-xs text-slate-400">
+                <?= array_sum(array_column($items, 'points')) ?> / <?= array_sum(array_column($items, 'max_points')) ?> pts
+            </span>
+        </div>
+        <div class="divide-y divide-slate-800/80">
+            <?php foreach ($items as $check): ?>
+            <div class="p-5 flex flex-col md:flex-row md:items-start justify-between gap-4">
+                <div class="space-y-1.5 flex-1">
+                    <div class="flex items-center gap-2.5">
+                        <?php if ($check['status'] === 'pass'): ?>
+                            <span class="bg-emerald-950 text-emerald-400 border border-emerald-800 text-xs px-2 py-0.5 rounded font-medium">PASS</span>
+                        <?php elseif ($check['status'] === 'warn'): ?>
+                            <span class="bg-amber-950 text-amber-400 border border-amber-800 text-xs px-2 py-0.5 rounded font-medium">WARN</span>
+                        <?php else: ?>
+                            <span class="bg-red-950 text-red-400 border border-red-800 text-xs px-2 py-0.5 rounded font-medium">FAIL</span>
+                        <?php endif; ?>
+                        <span class="font-medium text-white"><?= htmlspecialchars($check['name']) ?></span>
+                    </div>
+
+                    <p class="text-xs font-mono text-slate-300 bg-black/30 px-2.5 py-1.5 rounded break-all">
+                        <?= htmlspecialchars($check['value']) ?>
+                    </p>
+
+                    <?php if (!empty($check['recommendation'])): ?>
+                    <div class="text-xs text-amber-300/90 bg-amber-950/30 border border-amber-900/50 rounded px-3 py-2 mt-2">
+                        <strong>Recommendation:</strong> <?= htmlspecialchars($check['recommendation']) ?>
+                    </div>
+                    <?php endif; ?>
+                </div>
+                <div class="text-xs text-slate-400 shrink-0 font-mono">
+                    +<?= $check['points'] ?>/<?= $check['max_points'] ?> pts
+                </div>
+            </div>
+            <?php endforeach; ?>
+        </div>
+    </div>
+    <?php endforeach; ?>
+
+    <!-- Raw State Collapsible -->
+    <details class="bg-slate-800/30 border border-slate-800 rounded-xl p-4">
+        <summary class="cursor-pointer text-sm font-medium text-slate-300 hover:text-white">
+            View Raw Captured Snapshot (JSON)
+        </summary>
+        <pre class="mt-4 text-xs bg-black/50 p-4 rounded overflow-auto max-h-96 text-emerald-300"><?= htmlspecialchars($domain['latest_json'] ?? '{}') ?></pre>
+    </details>
+
+</div>
+</body>
+</html>
