@@ -136,7 +136,6 @@ function gatherState(string $domain, string $dkimSelector): array
     curl_exec($chHttp);
     $httpCode = curl_getinfo($chHttp, CURLINFO_HTTP_CODE);
     $httpRedirect = curl_getinfo($chHttp, CURLINFO_REDIRECT_URL);
-    curl_close($chHttp);
 
     // 4. HTTPS Web Headers & Security
     $ch = curl_init("https://$domain");
@@ -151,7 +150,6 @@ function gatherState(string $domain, string $dkimSelector): array
     $response = curl_exec($ch);
     $httpsCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
     $httpsRedirect = curl_getinfo($ch, CURLINFO_REDIRECT_URL);
-    curl_close($ch);
 
     $headers = [];
     if ($response !== false) {
@@ -196,7 +194,6 @@ function gatherState(string $domain, string $dkimSelector): array
     ]);
     curl_exec($chSec);
     $secTxtCode = curl_getinfo($chSec, CURLINFO_HTTP_CODE);
-    curl_close($chSec);
 
     return [
         "dns" => $dns,
@@ -714,7 +711,6 @@ function sendMailgunAlert(string $domain, string $report): void
         ],
     ]);
     curl_exec($ch);
-    curl_close($ch);
 }
 function runCheckForDomain(PDO $db, int $domainId): void
 {
