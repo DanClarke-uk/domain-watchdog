@@ -1,0 +1,36 @@
+services:
+  web:
+    image: php:8.3-apache
+    container_name: watchdog_web
+    volumes:
+      - /opt/watchdog/src:/var/www/html
+      - /opt/watchdog/data:/var/www/data
+    environment:
+      - MAILGUN_API_KEY=${MAILGUN_API_KEY}
+      - MAILGUN_DOMAIN=https://mg.domain.com
+      - MAILGUN_REGION=eu # Use 'eu' for European Mailgun servers, or 'us'
+      - ALERT_TO_EMAIL=domains@domain.com
+    command: >
+      sh -c "mkdir -p /var/www/data &&
+             chown -R www-data:www-data /var/www/data &&
+             apache2-foreground"
+    restart: unless-stopped
+  worker:
+    image: php:8.3-cli
+    container_name: watchdog_worker
+    volumes:
+      - /opt/watchdog/src:/var/www/html
+      - /opt/watchdog/data:/var/www/data
+    environment:
+      - MAILGUN_API_KEY=${MAILGUN_API_KEY}
+      - MAILGUN_DOMAIN=https://mg.domain.com
+      - MAILGUN_REGION=eu # Use 'eu' for European Mailgun servers, or 'us'
+      - ALERT_TO_EMAIL=domains@domain.com
+    command: >
+      sh -c "while true; do
+               php /var/www/html/worker.php;
+               sleep 86400;
+             done"
+    depends_on:
+      - web
+    restart: unless-stopped
