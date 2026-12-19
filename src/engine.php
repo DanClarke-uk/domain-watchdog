@@ -3,8 +3,8 @@ declare(strict_types=1);
 
 function getDb(): PDO
 {
-    if(!file_exists('/var/www/data/watchdog.sqlite')) {
-        die('File is missing');
+    if(!is_writable('/var/www/data')) {
+        die('SQLite folder unwritable, please sort');
     }
     $db = new PDO("sqlite:/var/www/data/watchdog.sqlite");
     $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
