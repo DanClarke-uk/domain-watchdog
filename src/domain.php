@@ -87,12 +87,13 @@ $badgeStyle = $gradeColors[$audit['grade'] ?? 'F'] ?? $gradeColors['F'];
             <h1 class="text-2xl font-bold text-white mt-1"><?= htmlspecialchars($domain['domain']) ?></h1>
             <p class="text-xs text-slate-400">
                 DKIM Selector: <span class="text-slate-200"><?= htmlspecialchars($domain['dkim_selector']) ?></span> &bull;
-                Last Checked: <span class="text-slate-200"><?= $domain['last_checked'] ?? 'Never' ?> UTC</span>
+                Last Checked: <span class="text-slate-200"><?= htmlspecialchars((string)($domain['last_checked'] ?? 'Never'), ENT_QUOTES, 'UTF-8') ?> UTC</span>
             </p>
         </div>
         <div class="flex gap-2">
             <?php if ($domain['status'] === 'changed'): ?>
             <form method="POST">
+                <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8') ?>">
                 <input type="hidden" name="action" value="approve_baseline">
                 <button class="bg-red-700 hover:bg-red-600 text-white px-4 py-2 rounded text-sm font-medium">
                     Approve New Baseline
