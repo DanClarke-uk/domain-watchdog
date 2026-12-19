@@ -3,6 +3,9 @@ declare(strict_types=1);
 
 function getDb(): PDO
 {
+    if(!file_exists('/var/www/data/watchdog.sqlite')) {
+        die('File is missing');
+    }
     $db = new PDO("sqlite:/var/www/data/watchdog.sqlite");
     $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
     $db->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
