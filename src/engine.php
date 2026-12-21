@@ -1,12 +1,16 @@
 <?php
 declare(strict_types=1);
 
+// Domains scoring below this are flagged as needing attention on the dashboard.
+const LOW_SCORE_THRESHOLD = 60;
+
 function getDb(): PDO
 {
-    if(!is_writable('/var/www/data')) {
+    $dataDir = getenv('WATCHDOG_DATA_DIR') ?: '/var/www/data';
+    if(!is_writable($dataDir)) {
         die('SQLite folder unwritable, please sort');
     }
-    $db = new PDO("sqlite:/var/www/data/watchdog.sqlite");
+    $db = new PDO("sqlite:$dataDir/watchdog.sqlite");
     $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
     $db->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
     $db->exec("PRAGMA busy_timeout = 5000;");
@@ -29,8 +33,151 @@ function getDb(): PDO
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY(domain_id) REFERENCES domains(id) ON DELETE CASCADE
         );
+        CREATE TABLE IF NOT EXISTS domain_groups (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT UNIQUE NOT NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
     ");
+
+    // Migration: add group_id to existing domains tables
+    $cols = array_column($db->query("PRAGMA table_info(domains)")->fetchAll(), 'name');
+    if (!in_array('group_id', $cols, true)) {
+        $db->exec("ALTER TABLE domains ADD COLUMN group_id INTEGER REFERENCES domain_groups(id) ON DELETE SET NULL");
+    }
     return $db;
+}
+
+function scoreToGrade(int $score): string
+{
+    return match (true) {
+        $score >= 90 => "A",
+        $score >= 80 => "B",
+        $score >= 70 => "C",
+        $score >= 60 => "D",
+        default => "F",
+    };
+}
+
+/**
+ * Average the scores of a set of evaluated domains into one group score.
+ * $audits is a list of ['domain' => string, 'id' => int, 'score' => int] rows.
+ */
+function summariseGroup(array $audits): array
+{
+    $scored = array_values(array_filter($audits, fn($a) => $a['score'] !== null));
+    $count = count($audits);
+    if (empty($scored)) {
+        return ['score' => null, 'grade' => '-', 'count' => $count, 'low' => 0, 'worst' => null];
+    }
+    $scores = array_column($scored, 'score');
+    $avg = (int) round(array_sum($scores) / count($scores));
+    usort($scored, fn($a, $b) => $a['score'] <=> $b['score']);
+    return [
+        'score' => $avg,
+        'grade' => scoreToGrade($avg),
+        'count' => $count,
+        'low' => count(array_filter($scores, fn($s) => $s < LOW_SCORE_THRESHOLD)),
+        'worst' => $scored[0],
+    ];
+}
+
+/** Reverse an IPv4 address for a DNSBL query (1.2.3.4 -> 4.3.2.1). */
+function reverseIpv4(string $ip): string
+{
+    return implode('.', array_reverse(explode('.', $ip)));
+}
+
+/**
+ * Query a DNS blocklist. Returns 'listed', 'clean' or 'error'.
+ * Error answers (e.g. Spamhaus 127.255.255.x when queried via a public resolver,
+ * SURBL/URIBL 127.0.0.1 when the resolver is blocked) are reported as 'error' so
+ * they never count as a listing.
+ */
+function queryDnsbl(string $query, array $errorCodes = []): array
+{
+    $records = @dns_get_record($query, DNS_A) ?: [];
+    $ips = array_values(array_filter(array_column($records, 'ip')));
+    if (empty($ips)) {
+        return ['result' => 'clean', 'codes' => []];
+    }
+    foreach ($ips as $ip) {
+        if (str_starts_with($ip, '127.255.255.') || in_array($ip, $errorCodes, true)) {
+            return ['result' => 'error', 'codes' => $ips];
+        }
+    }
+    return ['result' => 'listed', 'codes' => $ips];
+}
+
+/**
+ * Check the domain and its web/mail server IPs against public blocklists.
+ * Set SPAMHAUS_DQS_KEY (free for low-volume use) so Spamhaus answers even when
+ * the container's DNS goes via a public resolver such as 1.1.1.1 or 8.8.8.8.
+ */
+function gatherReputation(string $domain, array $aRecords, array $mxRecords): array
+{
+    $dqsKey = trim((string) getenv('SPAMHAUS_DQS_KEY'));
+    $dbl = $dqsKey !== '' ? "$dqsKey.dbl.dq.spamhaus.net" : 'dbl.spamhaus.org';
+    $zen = $dqsKey !== '' ? "$dqsKey.zen.dq.spamhaus.net" : 'zen.spamhaus.org';
+
+    // name => [zone, extra error codes, test entry that the list always reports as listed]
+    $domainLists = [
+        'Spamhaus DBL' => [$dbl, [], 'dbltest.com'],
+        'SURBL' => ['multi.surbl.org', ['127.0.0.1'], 'test.surbl.org'],
+        'URIBL' => ['multi.uribl.com', ['127.0.0.1'], 'test.uribl.com'],
+    ];
+    $ipLists = [
+        'Spamhaus ZEN' => [$zen, [], '2.0.0.127'],
+        'SpamCop' => ['bl.spamcop.net', [], '2.0.0.127'],
+    ];
+
+    // A list only counts if its test entry answers as listed. Otherwise DNS is
+    // broken or the list refuses us, and "no answer" must not read as "clean".
+    $reachable = function (string $zone, array $errors, string $testEntry): bool {
+        return queryDnsbl("$testEntry.$zone", $errors)['result'] === 'listed';
+    };
+    $unreachable = ['result' => 'error', 'codes' => []];
+
+    $checks = [];
+    foreach ($domainLists as $name => [$zone, $errors, $test]) {
+        $r = $reachable($zone, $errors, $test) ? queryDnsbl("$domain.$zone", $errors) : $unreachable;
+        $checks[] = ['list' => $name, 'target' => $domain] + $r;
+    }
+
+    // Web server IPs plus the IPs of each MX host (public IPv4 only)
+    $ips = array_column($aRecords, 'ip');
+    foreach (array_slice(array_column($mxRecords, 'target'), 0, 5) as $mxHost) {
+        foreach (@dns_get_record($mxHost, DNS_A) ?: [] as $rec) {
+            $ips[] = $rec['ip'] ?? '';
+        }
+    }
+    $ips = array_values(array_unique(array_filter(
+        $ips,
+        fn($ip) => filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 | FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE),
+    )));
+    sort($ips);
+    if (!empty($ips)) {
+        foreach ($ipLists as $name => [$zone, $errors, $test]) {
+            $ok = $reachable($zone, $errors, $test);
+            foreach (array_slice($ips, 0, 10) as $ip) {
+                $r = $ok ? queryDnsbl(reverseIpv4($ip) . ".$zone", $errors) : $unreachable;
+                $checks[] = ['list' => $name, 'target' => $ip] + $r;
+            }
+        }
+    }
+
+    $listedOn = [];
+    foreach ($checks as $c) {
+        if ($c['result'] === 'listed') {
+            $listedOn[] = "{$c['list']}: {$c['target']}";
+        }
+    }
+    sort($listedOn);
+
+    return [
+        'listed_on' => $listedOn,
+        'checks' => $checks,
+    ];
 }
 
 function countSpfLookups(string $domain, int $depth = 0): int
@@ -336,22 +483,14 @@ function gatherState(PDO $db, string $domain, string $dkimSelector, int $domainI
         ksort($headers);
     }
 
-    // 5. Check /.well-known/security.txt
-    $chSec = curl_init("https://$domain/.well-known/security.txt");
-    curl_setopt_array($chSec, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_NOBODY => true,
-        CURLOPT_FOLLOWLOCATION => true,
-        CURLOPT_USERAGENT => $ua,
-        CURLOPT_TIMEOUT => 5,
-    ]);
-    curl_exec($chSec);
-    $secTxtCode = curl_getinfo($chSec, CURLINFO_HTTP_CODE);
+    // 6. Blocklist reputation (domain + web/mail server IPs)
+    $reputation = gatherReputation($domain, $dns["A"], $dns["MX"]);
 
     return [
         "dns" => $dns,
         "ssl" => $ssl,
         "registration" => $registration,
+        "reputation" => $reputation,
         "web" => [
             "http_status" => $httpCode,
             "http_redirect" => $httpRedirect,
@@ -793,26 +932,6 @@ function evaluateDomainHealth(array $state, string $domain = ""): array
             "Configure port 80 to issue a 301 permanent redirect to HTTPS.",
         );
     }
-    if (!empty($hdrs["strict-transport-security"])) {
-        $addCheck(
-            "Web & Headers",
-            "HSTS (Strict-Transport-Security)",
-            "pass",
-            4,
-            4,
-            $hdrs["strict-transport-security"],
-        );
-    } else {
-        $addCheck(
-            "Web & Headers",
-            "HSTS (Strict-Transport-Security)",
-            "warn",
-            0,
-            4,
-            "Missing",
-            'Add "Strict-Transport-Security: max-age=31536000; includeSubDomains" to prevent protocol downgrade attacks.',
-        );
-    }
     if (!empty($hdrs["content-security-policy"])) {
         $addCheck(
             "Web & Headers",
@@ -906,14 +1025,58 @@ function evaluateDomainHealth(array $state, string $domain = ""): array
             "Add Referrer-Policy and Permissions-Policy headers to control referrer leakage and browser API access.",
         );
     }
+    // --- REPUTATION (DNS blocklists) ---
+    // Only scored when a snapshot includes reputation data (older snapshots are skipped).
+    if (isset($state["reputation"]["checks"])) {
+        $repChecks = $state["reputation"]["checks"];
+        $groupsSpec = [
+            "Domain Blocklists" => [
+                "filter" => fn($c) => !filter_var($c["target"], FILTER_VALIDATE_IP),
+                "points" => 10,
+                "fix" => "Your domain is listed on a domain blocklist, so links to it and mail from it are likely being filtered. Find the cause (compromised site, spammy sends) and request delisting with each list.",
+            ],
+            "Server IP Blocklists" => [
+                "filter" => fn($c) => (bool) filter_var($c["target"], FILTER_VALIDATE_IP),
+                "points" => 8,
+                "fix" => "A web or mail server IP is blocklisted. Check for compromised accounts or open relays on that server, then request delisting.",
+            ],
+        ];
+        foreach ($groupsSpec as $label => $spec) {
+            $subset = array_values(array_filter($repChecks, $spec["filter"]));
+            if (empty($subset)) {
+                continue;
+            }
+            $listed = array_filter($subset, fn($c) => $c["result"] === "listed");
+            $errored = array_filter($subset, fn($c) => $c["result"] === "error");
+            $answered = count($subset) - count($errored);
+            $erroredLists = implode(", ", array_unique(array_column($errored, "list")));
+
+            if (!empty($listed)) {
+                $names = array_map(fn($c) => "{$c['list']} ({$c['target']})", $listed);
+                $addCheck("Reputation", $label, "fail", 0, $spec["points"], "Listed on " . implode(", ", $names), $spec["fix"]);
+            } elseif ($answered === 0) {
+                // Nothing answered: don't penalise, but don't award points either.
+                $addCheck(
+                    "Reputation",
+                    $label,
+                    "warn",
+                    0,
+                    0,
+                    "Could not verify (no answer from $erroredLists)",
+                    "The blocklists did not answer. Most refuse queries sent via public DNS resolvers (1.1.1.1, 8.8.8.8): point the container at a local resolver such as Unbound, or set SPAMHAUS_DQS_KEY to a free Spamhaus DQS key.",
+                );
+            } else {
+                $value = "Not listed (" . $answered . " lookup" . ($answered === 1 ? "" : "s") . ")";
+                if ($erroredLists !== "") {
+                    $value .= "; unverified: $erroredLists";
+                }
+                $addCheck("Reputation", $label, "pass", $spec["points"], $spec["points"], $value);
+            }
+        }
+    }
+
     $score = $max > 0 ? (int) round(($earned / $max) * 100) : 0;
-    $grade = match (true) {
-        $score >= 90 => "A",
-        $score >= 80 => "B",
-        $score >= 70 => "C",
-        $score >= 60 => "D",
-        default => "F",
-    };
+    $grade = scoreToGrade($score);
     return [
         "score" => $score,
         "grade" => $grade,
@@ -929,7 +1092,10 @@ function findDifferences(array $old, array $new, string $path = ""): array
         $old["ssl"]["days_left"],
         $new["ssl"]["days_left"],
         $old["registration"]["days_left"],
-        $new["registration"]["days_left"]
+        $new["registration"]["days_left"],
+        // Only alert on blocklist listings changing, not per-query detail or resolver hiccups
+        $old["reputation"]["checks"],
+        $new["reputation"]["checks"]
     );
     $diffs = [];
     foreach (
@@ -999,6 +1165,13 @@ function runCheckForDomain(PDO $db, int $domainId): void
         return;
     }
     $baseline = json_decode($row["baseline_json"], true);
+    // Baselines taken before reputation checks existed: adopt the current
+    // reputation silently so the upgrade doesn't fire an alert for every domain.
+    if (!isset($baseline["reputation"]) && isset($current["reputation"])) {
+        $baseline["reputation"] = $current["reputation"];
+        $db->prepare("UPDATE domains SET baseline_json = ? WHERE id = ?")
+            ->execute([json_encode($baseline, JSON_PRETTY_PRINT), $domainId]);
+    }
     $diffs = findDifferences($baseline, $current);
     if (!empty($diffs)) {
         $report = implode("\n\n", $diffs);
