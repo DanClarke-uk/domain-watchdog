@@ -442,12 +442,10 @@ function gatherState(PDO $db, string $domain, string $dkimSelector, int $domainI
     }
 
     curl_multi_remove_handle($mh, $chRdap);
-    curl_close($chRdap);
 
     // Clean up multi handles
     foreach ([$chHttp, $chHttps, $chSec] as $ch) {
         curl_multi_remove_handle($mh, $ch);
-        curl_close($ch);
     }
     curl_multi_close($mh);
 
