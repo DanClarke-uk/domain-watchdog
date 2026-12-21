@@ -139,179 +139,138 @@ function h($v): string
     <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
 </head>
 <body class="bg-slate-900 text-slate-100 min-h-screen p-6">
-<div class="max-w-6xl mx-auto space-y-8">
+<div class="max-w-6xl mx-auto space-y-4">
 
-    <div class="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 border-b border-slate-800 pb-6">
-        <div>
-            <h1 class="text-2xl font-bold text-white">Domain Watchdog</h1>
-            <p class="text-slate-400 text-sm">Monitoring DNS, Email Security, SSL/TLS, HTTP Security Headers and Blocklist Reputation</p>
+    <!-- Header: title, summary pills, run all -->
+    <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
+        <div class="flex flex-wrap items-center gap-2">
+            <h1 class="text-xl font-bold text-white mr-2">Domain Watchdog</h1>
+            <span class="text-xs bg-slate-800 border border-slate-700 rounded-full px-2.5 py-1 text-slate-300"><?= count($all) ?> domains</span>
+            <span class="text-xs bg-slate-800 border border-slate-700 rounded-full px-2.5 py-1 text-slate-300">
+                Avg <span class="font-bold <?= scoreText($overall['score']) ?>"><?= $overall['score'] === null ? '–' : $overall['grade'] . ' ' . $overall['score'] . '%' ?></span>
+            </span>
+            <a href="<?= h(qs(['low' => $lowOnly ? '' : '1'])) ?>" title="<?= $lowOnly ? 'Show all' : 'Show only these' ?>"
+               class="text-xs rounded-full px-2.5 py-1 border <?= $overall['low'] > 0 ? 'bg-red-950/60 border-red-800 text-red-300 hover:bg-red-900/60' : 'bg-slate-800 border-slate-700 text-slate-400' ?> <?= $lowOnly ? 'ring-2 ring-red-500' : '' ?>">
+                <span class="font-bold"><?= $overall['low'] ?></span> below <?= LOW_SCORE_THRESHOLD ?>%
+            </a>
+            <?php if ($changedCount > 0): ?>
+                <span class="text-xs rounded-full px-2.5 py-1 border bg-amber-950/50 border-amber-800 text-amber-300"><span class="font-bold"><?= $changedCount ?></span> changed</span>
+            <?php endif; ?>
+            <?php if ($listedCount > 0): ?>
+                <span class="text-xs rounded-full px-2.5 py-1 border bg-red-950/60 border-red-800 text-red-300"><span class="font-bold"><?= $listedCount ?></span> blocklisted</span>
+            <?php endif; ?>
         </div>
-        <form method="POST" class="flex gap-2">
+        <form method="POST">
             <input type="hidden" name="action" value="check_all">
             <input type="hidden" name="return_to" value="<?= h($returnTo) ?>">
-            <button class="bg-slate-800 hover:bg-slate-700 border border-slate-700 px-4 py-2 rounded text-sm font-medium transition">
-                Run All Checks Now
+            <button class="bg-blue-600 hover:bg-blue-500 text-white px-5 py-2 rounded-lg text-sm font-semibold shadow transition">
+                ↻ Run All Checks
             </button>
         </form>
     </div>
 
-    <!-- Overview strip -->
-    <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
-        <div class="bg-slate-800/40 border border-slate-800 rounded-lg p-4">
-            <div class="text-xs text-slate-400 uppercase">Domains</div>
-            <div class="text-2xl font-bold text-white"><?= count($all) ?></div>
-        </div>
-        <div class="bg-slate-800/40 border border-slate-800 rounded-lg p-4">
-            <div class="text-xs text-slate-400 uppercase">Average score</div>
-            <div class="text-2xl font-bold <?= scoreText($overall['score']) ?>">
-                <?= $overall['score'] === null ? '–' : $overall['grade'] . ' · ' . $overall['score'] . '%' ?>
-            </div>
-        </div>
-        <a href="<?= h(qs(['low' => $lowOnly ? '' : '1'])) ?>"
-           class="rounded-lg p-4 border <?= $overall['low'] > 0 ? 'bg-red-950/50 border-red-800 hover:bg-red-950/80' : 'bg-slate-800/40 border-slate-800' ?> <?= $lowOnly ? 'ring-2 ring-red-500' : '' ?>">
-            <div class="text-xs <?= $overall['low'] > 0 ? 'text-red-300' : 'text-slate-400' ?> uppercase">Below <?= LOW_SCORE_THRESHOLD ?>%</div>
-            <div class="text-2xl font-bold <?= $overall['low'] > 0 ? 'text-red-400' : 'text-emerald-400' ?>"><?= $overall['low'] ?></div>
-            <?php if ($overall['low'] > 0): ?><div class="text-xs text-red-300/80"><?= $lowOnly ? 'Showing only these · clear' : 'Click to show only these' ?></div><?php endif; ?>
+    <!-- Add domain -->
+    <form method="POST" class="flex flex-wrap gap-2">
+        <input type="hidden" name="action" value="add">
+        <input type="hidden" name="return_to" value="<?= h($returnTo) ?>">
+        <input type="text" name="domain" placeholder="Add a domain, e.g. example.com" required
+               class="flex-1 min-w-[200px] bg-slate-800/60 border border-slate-700 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500">
+        <input type="text" name="dkim_selector" placeholder="DKIM selector (optional)"
+               class="w-48 bg-slate-800/60 border border-slate-700 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500">
+        <select name="group_id" class="w-40 bg-slate-800/60 border border-slate-700 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500">
+            <option value="">No group</option>
+            <?php foreach ($groups as $g): ?>
+                <option value="<?= $g['id'] ?>" <?= (string)$filter === (string)$g['id'] ? 'selected' : '' ?>><?= h($g['name']) ?></option>
+            <?php endforeach; ?>
+        </select>
+        <button class="bg-slate-700 hover:bg-slate-600 text-white px-4 py-2 rounded text-sm font-medium transition">+ Add</button>
+    </form>
+
+    <!-- Group pills + new group form -->
+    <div class="flex flex-wrap items-center gap-2">
+        <a href="<?= h(qs(['group' => 'all'])) ?>"
+           class="text-xs rounded-full px-3 py-1 border <?= $filter === 'all' ? 'bg-blue-600 border-blue-500 text-white' : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700' ?>">All</a>
+        <?php
+        // Worst groups first so problems stand out
+        usort($groupRows, fn($a, $b) => ($a['score'] ?? 101) <=> ($b['score'] ?? 101));
+        foreach ($groupRows as $g):
+            $active = $filter === $g['key'];
+            $tip = $g['count'] . ' domain' . ($g['count'] === 1 ? '' : 's')
+                . ($g['worst'] ? ' · lowest: ' . $g['worst']['domain'] . ' (' . $g['worst']['score'] . '%)' : '');
+        ?>
+        <a href="<?= h(qs(['group' => $g['key']])) ?>" title="<?= h($tip) ?>"
+           class="inline-flex items-center gap-1.5 text-xs rounded-full pl-3 pr-1 py-0.5 border transition
+                  <?= $active ? 'ring-2 ring-blue-500' : '' ?>
+                  <?= $g['low'] > 0 ? 'bg-red-950/40 border-red-800/80 hover:bg-red-950/70' : 'bg-slate-800 border-slate-700 hover:bg-slate-700' ?>">
+            <span class="text-slate-200"><?= h($g['name']) ?></span>
+            <?php if ($g['low'] > 0): ?>
+                <span class="text-red-400 font-semibold"><?= $g['low'] ?> low</span>
+            <?php endif; ?>
+            <span class="rounded-full px-2 py-0.5 bg-slate-900/80 font-bold <?= scoreText($g['score']) ?>">
+                <?= h($g['grade']) ?><?= $g['score'] === null ? '' : ' ' . $g['score'] . '%' ?>
+            </span>
         </a>
-        <div class="rounded-lg p-4 border <?= ($changedCount + $listedCount) > 0 ? 'bg-amber-950/40 border-amber-800' : 'bg-slate-800/40 border-slate-800' ?>">
-            <div class="text-xs text-slate-400 uppercase">Changed · Blocklisted</div>
-            <div class="text-2xl font-bold <?= ($changedCount + $listedCount) > 0 ? 'text-amber-400' : 'text-emerald-400' ?>"><?= $changedCount ?> · <?= $listedCount ?></div>
-        </div>
+        <?php endforeach; ?>
+
+        <form method="POST" class="inline-flex gap-1">
+            <input type="hidden" name="action" value="add_group">
+            <input type="hidden" name="return_to" value="<?= h($returnTo) ?>">
+            <input type="text" name="name" placeholder="New group" required
+                   class="w-32 bg-slate-800/60 border border-slate-700 rounded-full px-3 py-1 text-xs text-white focus:outline-none focus:border-blue-500">
+            <button class="text-xs bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-full px-2.5 py-1">+</button>
+        </form>
+
+        <?php if (!empty($groups)): ?>
+        <details class="relative">
+            <summary class="list-none cursor-pointer text-xs text-slate-500 hover:text-slate-300 px-1 py-1">Edit groups</summary>
+            <div class="absolute z-10 mt-2 w-80 bg-slate-800 border border-slate-700 rounded-lg p-3 shadow-xl space-y-2">
+                <?php foreach ($groups as $g): ?>
+                <div class="flex gap-1 items-center">
+                    <form method="POST" class="flex gap-1 flex-1">
+                        <input type="hidden" name="action" value="rename_group">
+                        <input type="hidden" name="group_id" value="<?= $g['id'] ?>">
+                        <input type="hidden" name="return_to" value="<?= h($returnTo) ?>">
+                        <input type="text" name="name" value="<?= h($g['name']) ?>" required
+                               class="flex-1 min-w-0 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-blue-500">
+                        <button class="text-xs bg-slate-700 hover:bg-slate-600 px-2 py-1 rounded">Rename</button>
+                    </form>
+                    <form method="POST" onsubmit="return confirm('Delete this group? Its domains become ungrouped.');">
+                        <input type="hidden" name="action" value="delete_group">
+                        <input type="hidden" name="group_id" value="<?= $g['id'] ?>">
+                        <input type="hidden" name="return_to" value="/">
+                        <button class="text-xs text-slate-500 hover:text-red-400 px-1.5 py-1" title="Delete group">✕</button>
+                    </form>
+                </div>
+                <?php endforeach; ?>
+            </div>
+        </details>
+        <?php endif; ?>
     </div>
 
     <?php if (!empty($alerts)): ?>
-    <div class="bg-red-950/60 border border-red-800 rounded-lg p-5 space-y-4">
-        <h2 class="text-red-400 font-semibold flex items-center gap-2">
-            <span>⚠️ Unacknowledged Configuration Changes (<?= count($alerts) ?>)</span>
-        </h2>
-        <?php foreach ($alerts as $alert): ?>
-        <div class="bg-slate-900/90 border border-red-900/50 rounded p-4">
-            <div class="flex justify-between items-center mb-2">
-                <a href="/domain.php?id=<?= $alert['domain_id'] ?>" class="font-bold text-white hover:underline">
-                    <?= h($alert['domain']) ?>
-                </a>
-                <span class="text-xs text-slate-400"><?= $alert['created_at'] ?> UTC</span>
-            </div>
-            <pre class="text-xs text-red-300 bg-black/40 p-3 rounded overflow-x-auto whitespace-pre-wrap"><?= h($alert['diff_summary']) ?></pre>
-            <form method="POST" class="mt-3">
-                <input type="hidden" name="action" value="approve_baseline">
-                <input type="hidden" name="id" value="<?= $alert['domain_id'] ?>">
-                <input type="hidden" name="return_to" value="<?= h($returnTo) ?>">
-                <button class="bg-red-700 hover:bg-red-600 text-white text-xs px-3 py-1.5 rounded font-medium">
-                    Acknowledge & Set as New Baseline
-                </button>
-            </form>
-        </div>
+    <div class="bg-red-950/50 border border-red-800 rounded-lg p-3 space-y-2">
+        <h2 class="text-red-400 text-sm font-semibold">⚠️ Unacknowledged changes (<?= count($alerts) ?>)</h2>
+        <?php foreach ($alerts as $alert):
+            $changeCount = count(preg_split('/\n\n(?=\[)/', trim($alert['diff_summary'])));
+        ?>
+        <details class="bg-slate-900/80 border border-red-900/50 rounded">
+            <summary class="cursor-pointer list-none flex flex-wrap items-center gap-3 px-3 py-2 text-sm">
+                <span class="text-red-400">▸</span>
+                <a href="/domain.php?id=<?= $alert['domain_id'] ?>" class="font-semibold text-white hover:underline"><?= h($alert['domain']) ?></a>
+                <span class="text-xs text-red-300"><?= $changeCount ?> change<?= $changeCount === 1 ? '' : 's' ?></span>
+                <span class="text-xs text-slate-500"><?= $alert['created_at'] ?> UTC</span>
+                <form method="POST" class="ml-auto">
+                    <input type="hidden" name="action" value="approve_baseline">
+                    <input type="hidden" name="id" value="<?= $alert['domain_id'] ?>">
+                    <input type="hidden" name="return_to" value="<?= h($returnTo) ?>">
+                    <button class="bg-red-700 hover:bg-red-600 text-white text-xs px-3 py-1 rounded font-medium">Acknowledge &amp; set baseline</button>
+                </form>
+            </summary>
+            <pre class="text-xs text-red-300 bg-black/40 mx-3 mb-3 p-3 rounded overflow-x-auto whitespace-pre-wrap max-h-80 overflow-y-auto"><?= h($alert['diff_summary']) ?></pre>
+        </details>
         <?php endforeach; ?>
     </div>
     <?php endif; ?>
-
-    <!-- Group scores -->
-    <?php if (!empty($groupRows)): ?>
-    <div class="space-y-3">
-        <div class="flex items-center justify-between">
-            <h2 class="text-sm font-semibold text-slate-300 uppercase tracking-wider">Groups</h2>
-            <?php if ($filter !== 'all'): ?>
-                <a href="<?= h(qs(['group' => 'all'])) ?>" class="text-xs text-blue-400 hover:underline">Show all groups</a>
-            <?php endif; ?>
-        </div>
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            <?php
-            // Worst groups first so problems stand out
-            usort($groupRows, fn($a, $b) => ($a['score'] ?? 101) <=> ($b['score'] ?? 101));
-            foreach ($groupRows as $g):
-                $active = $filter === $g['key'];
-            ?>
-            <a href="<?= h(qs(['group' => $g['key']])) ?>"
-               class="block rounded-lg p-4 border transition hover:bg-slate-800/70
-                      <?= $g['low'] > 0 ? 'border-red-800/80 bg-red-950/20' : 'border-slate-800 bg-slate-800/40' ?>
-                      <?= $active ? 'ring-2 ring-blue-500' : '' ?>">
-                <div class="flex items-start justify-between gap-3">
-                    <div class="min-w-0">
-                        <div class="font-semibold text-white truncate"><?= h($g['name']) ?></div>
-                        <div class="text-xs text-slate-400">
-                            <?= $g['count'] ?> domain<?= $g['count'] === 1 ? '' : 's' ?>
-                            <?php if ($g['low'] > 0): ?>
-                                · <span class="text-red-400 font-semibold"><?= $g['low'] ?> below <?= LOW_SCORE_THRESHOLD ?>%</span>
-                            <?php endif; ?>
-                        </div>
-                    </div>
-                    <div class="text-right shrink-0">
-                        <div class="text-2xl font-extrabold leading-none <?= scoreText($g['score']) ?>"><?= h($g['grade']) ?></div>
-                        <div class="text-xs text-slate-300"><?= $g['score'] === null ? 'n/a' : $g['score'] . '%' ?></div>
-                    </div>
-                </div>
-                <div class="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden mt-3">
-                    <div class="h-full <?= scoreBar($g['score']) ?>" style="width: <?= (int)($g['score'] ?? 0) ?>%"></div>
-                </div>
-                <?php if ($g['worst'] && $g['count'] > 1): ?>
-                <div class="text-xs text-slate-500 mt-2 truncate">
-                    Lowest: <span class="<?= scoreText($g['worst']['score']) ?>"><?= h($g['worst']['domain']) ?> (<?= $g['worst']['score'] ?>%)</span>
-                </div>
-                <?php endif; ?>
-            </a>
-            <?php endforeach; ?>
-        </div>
-    </div>
-    <?php endif; ?>
-
-    <form method="POST" class="bg-slate-800/50 border border-slate-800 p-4 rounded-lg flex flex-wrap gap-3 items-end">
-        <input type="hidden" name="action" value="add">
-        <input type="hidden" name="return_to" value="<?= h($returnTo) ?>">
-        <div class="flex-1 min-w-[200px]">
-            <label class="block text-xs text-slate-400 mb-1">Domain Name</label>
-            <input type="text" name="domain" placeholder="example.com" required
-                   class="w-full bg-slate-900 border border-slate-700 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500">
-        </div>
-        <div class="w-48">
-            <label class="block text-xs text-slate-400 mb-1">DKIM Selector</label>
-            <input type="text" name="dkim_selector" placeholder="default (e.g. google, s1)"
-                   class="w-full bg-slate-900 border border-slate-700 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500">
-        </div>
-        <div class="w-48">
-            <label class="block text-xs text-slate-400 mb-1">Group</label>
-            <select name="group_id" class="w-full bg-slate-900 border border-slate-700 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500">
-                <option value="">No group</option>
-                <?php foreach ($groups as $g): ?>
-                    <option value="<?= $g['id'] ?>" <?= (string)$filter === (string)$g['id'] ? 'selected' : '' ?>><?= h($g['name']) ?></option>
-                <?php endforeach; ?>
-            </select>
-        </div>
-        <button class="bg-blue-600 hover:bg-blue-500 text-white px-5 py-2 rounded text-sm font-medium transition">
-            + Add & Baseline
-        </button>
-    </form>
-
-    <details class="bg-slate-800/30 border border-slate-800 rounded-lg p-4" <?= empty($groups) ? 'open' : '' ?>>
-        <summary class="cursor-pointer text-sm font-medium text-slate-300 hover:text-white">Manage groups</summary>
-        <div class="mt-4 space-y-3">
-            <form method="POST" class="flex gap-2">
-                <input type="hidden" name="action" value="add_group">
-                <input type="hidden" name="return_to" value="<?= h($returnTo) ?>">
-                <input type="text" name="name" placeholder="New group, e.g. Personal or Client sites" required
-                       class="flex-1 bg-slate-900 border border-slate-700 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500">
-                <button class="bg-blue-600 hover:bg-blue-500 text-white px-4 py-2 rounded text-sm font-medium">Add group</button>
-            </form>
-            <?php foreach ($groups as $g): ?>
-            <div class="flex gap-2 items-center">
-                <form method="POST" class="flex gap-2 flex-1">
-                    <input type="hidden" name="action" value="rename_group">
-                    <input type="hidden" name="group_id" value="<?= $g['id'] ?>">
-                    <input type="hidden" name="return_to" value="<?= h($returnTo) ?>">
-                    <input type="text" name="name" value="<?= h($g['name']) ?>" required
-                           class="flex-1 bg-slate-900 border border-slate-700 rounded px-3 py-1.5 text-sm text-white focus:outline-none focus:border-blue-500">
-                    <button class="text-xs bg-slate-800 hover:bg-slate-700 px-3 py-1.5 rounded">Rename</button>
-                </form>
-                <form method="POST" onsubmit="return confirm('Delete this group? Its domains become ungrouped.');">
-                    <input type="hidden" name="action" value="delete_group">
-                    <input type="hidden" name="group_id" value="<?= $g['id'] ?>">
-                    <input type="hidden" name="return_to" value="/">
-                    <button class="text-xs text-slate-500 hover:text-red-400 px-2 py-1.5">Delete</button>
-                </form>
-            </div>
-            <?php endforeach; ?>
-        </div>
-    </details>
 
     <div class="space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
