@@ -12,6 +12,7 @@ services:
       - MAILGUN_DOMAIN=https://mg.domain.com
       - MAILGUN_REGION=eu # Use 'eu' for European Mailgun servers, or 'us'
       - ALERT_TO_EMAIL=domains@domain.com
+      - SPAMHAUS_DQS_KEY=${SPAMHAUS_DQS_KEY:-} # Optional: free Spamhaus DQS key for blocklist checks via public resolvers
     command: >
       sh -c "mkdir -p /var/www/data &&
              chown -R www-data:www-data /var/www/data &&
@@ -28,6 +29,7 @@ services:
       - MAILGUN_DOMAIN=https://mg.domain.com
       - MAILGUN_REGION=eu # Use 'eu' for European Mailgun servers, or 'us'
       - ALERT_TO_EMAIL=domains@domain.com
+      - SPAMHAUS_DQS_KEY=${SPAMHAUS_DQS_KEY:-} # Optional: free Spamhaus DQS key for blocklist checks via public resolvers
     command: >
       sh -c "while true; do
                php /var/www/html/worker.php;
