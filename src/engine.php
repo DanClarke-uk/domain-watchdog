@@ -714,7 +714,7 @@ function evaluateDomainHealth(array $state, string $domain = ""): array
     if ($hsts !== "") {
         preg_match('/max-age=(\d+)/i', $hsts, $m);
         $maxAge = (int) ($m[1] ?? 0);
-        if ($maxAge >= 31536000) {
+        if ($maxAge >= 15778800) {
             $addCheck("Web & Headers", "HSTS (Strict-Transport-Security)", "pass", 4, 4, $hsts);
         } else {
             $addCheck(
@@ -724,7 +724,7 @@ function evaluateDomainHealth(array $state, string $domain = ""): array
                 2,
                 4,
                 $hsts,
-                "Increase HSTS max-age to at least 31536000 seconds (1 year) for full protection."
+                "Increase HSTS max-age to at least 15778800 seconds (6 months) for full protection."
             );
         }
     } else {
@@ -735,7 +735,7 @@ function evaluateDomainHealth(array $state, string $domain = ""): array
             0,
             4,
             "Missing",
-            'Add "Strict-Transport-Security: max-age=31536000; includeSubDomains" to prevent protocol downgrade attacks.'
+            'Add "Strict-Transport-Security: max-age=15778800; includeSubDomains" to prevent protocol downgrade attacks.'
         );
     }
 
