@@ -8,6 +8,12 @@ Create groups under **Manage groups** on the dashboard (e.g. one per client or p
 
 The table sorts lowest score first by default (changed domains always on top). Rows below 60% or on a blocklist get a red edge, rows below 80% an amber edge.
 
+## Failed lookups
+
+A lookup that fails (DNS timeout, RDAP rate limit, blocklist not answering) is retried once. If it still fails, the last known value is kept, no change alert is raised, and the domain's report page lists what couldn't be refreshed. A record that DNS confirms is gone still alerts as removed.
+
+If a site stops answering while the watchdog itself is online, you get a single `[UNREACHABLE]` line instead of one "removed" line per header and certificate field.
+
 ## Reputation checks
 
 Each check queries DNS blocklists for the domain (Spamhaus DBL, SURBL, URIBL) and for its web and mail server IPs (Spamhaus ZEN, SpamCop). A new listing raises an alert like any other change.

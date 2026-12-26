@@ -4,6 +4,29 @@ declare(strict_types=1);
 // Domains scoring below this are flagged as needing attention on the dashboard.
 const LOW_SCORE_THRESHOLD = 60;
 
+// Parts of a snapshot that are fetched independently, so each can fail on its own.
+// path => [label for the report page, [section, field] pairs it covers (null = whole section)]
+const SNAPSHOT_PARTS = [
+    'dns.A' => ['A records', [['dns', 'A']]],
+    'dns.AAAA' => ['AAAA records', [['dns', 'AAAA']]],
+    'dns.MX' => ['MX records', [['dns', 'MX']]],
+    'dns.NS' => ['Nameservers', [['dns', 'NS']]],
+    'dns.CAA' => ['CAA records', [['dns', 'CAA']]],
+    'dns.DNSSEC_DS' => ['DNSSEC', [['dns', 'DNSSEC_DS']]],
+    'dns.SPF' => ['SPF', [['dns', 'SPF']]],
+    'dns.SPF_LOOKUPS' => ['SPF lookup count', [['dns', 'SPF_LOOKUPS']]],
+    'dns.DMARC' => ['DMARC', [['dns', 'DMARC']]],
+    'dns.DKIM' => ['DKIM', [['dns', 'DKIM']]],
+    'dns.MTA_STS' => ['MTA-STS', [['dns', 'MTA_STS']]],
+    'dns.TLS_RPT' => ['TLS reporting', [['dns', 'TLS_RPT']]],
+    'dns.BIMI' => ['BIMI', [['dns', 'BIMI']]],
+    'ssl' => ['SSL certificate', [['ssl', null]]],
+    'registration' => ['Registration expiry', [['registration', null]]],
+    'web.http' => ['HTTP response', [['web', 'http_status'], ['web', 'http_redirect']]],
+    'web.https' => ['HTTPS response', [['web', 'status_code'], ['web', 'redirect'], ['web', 'headers']]],
+    'web.security_txt' => ['security.txt', [['web', 'security_txt']]],
+];
+
 function getDb(): PDO
 {
     $dataDir = getenv('WATCHDOG_DATA_DIR') ?: '/var/www/data';
@@ -82,6 +105,24 @@ function summariseGroup(array $audits): array
     ];
 }
 
+/**
+ * DNS lookup that tells "no such record" ([]) apart from "the lookup failed" (null).
+ * PHP returns false for timeouts and server failures; those get one retry.
+ */
+function dnsLookup(string $name, int $type, int $attempts = 2): ?array
+{
+    for ($i = 1; $i <= $attempts; $i++) {
+        $records = @dns_get_record($name, $type);
+        if ($records !== false) {
+            return $records;
+        }
+        if ($i < $attempts) {
+            usleep(300000);
+        }
+    }
+    return null;
+}
+
 /** Reverse an IPv4 address for a DNSBL query (1.2.3.4 -> 4.3.2.1). */
 function reverseIpv4(string $ip): string
 {
@@ -96,7 +137,10 @@ function reverseIpv4(string $ip): string
  */
 function queryDnsbl(string $query, array $errorCodes = []): array
 {
-    $records = @dns_get_record($query, DNS_A) ?: [];
+    $records = dnsLookup($query, DNS_A, 1);
+    if ($records === null) {
+        return ['result' => 'error', 'codes' => []];
+    }
     $ips = array_values(array_filter(array_column($records, 'ip')));
     if (empty($ips)) {
         return ['result' => 'clean', 'codes' => []];
@@ -146,8 +190,11 @@ function gatherReputation(string $domain, array $aRecords, array $mxRecords): ar
 
     // Web server IPs plus the IPs of each MX host (public IPv4 only)
     $ips = array_column($aRecords, 'ip');
+    $ipsComplete = true;
     foreach (array_slice(array_column($mxRecords, 'target'), 0, 5) as $mxHost) {
-        foreach (@dns_get_record($mxHost, DNS_A) ?: [] as $rec) {
+        $mxIps = dnsLookup($mxHost, DNS_A);
+        $ipsComplete = $ipsComplete && $mxIps !== null;
+        foreach ($mxIps ?? [] as $rec) {
             $ips[] = $rec['ip'] ?? '';
         }
     }
@@ -177,15 +224,20 @@ function gatherReputation(string $domain, array $aRecords, array $mxRecords): ar
     return [
         'listed_on' => $listedOn,
         'checks' => $checks,
+        'ips_complete' => $ipsComplete, // false when a mail server's IP could not be looked up
     ];
 }
 
-function countSpfLookups(string $domain, int $depth = 0): int
+/** Count the DNS lookups an SPF record needs, or null if any part of it could not be fetched. */
+function countSpfLookups(string $domain, int $depth = 0): ?int
 {
     if ($depth > 10) {
         return 11; // Short-circuit once over the RFC 7208 limit
     }
-    $txt = @dns_get_record($domain, DNS_TXT) ?: [];
+    $txt = dnsLookup($domain, DNS_TXT);
+    if ($txt === null) {
+        return null;
+    }
     $spf = '';
     foreach ($txt as $r) {
         if (isset($r['txt']) && str_starts_with(strtolower($r['txt']), 'v=spf1')) {
@@ -201,7 +253,11 @@ function countSpfLookups(string $domain, int $depth = 0): int
     foreach (preg_split('/\s+/', trim($spf)) as $part) {
         $mech = ltrim(strtolower($part), '+-~?');
         if (preg_match('/^(include|redirect)[:=](.+)$/', $mech, $m)) {
-            $lookups += 1 + countSpfLookups($m[2], $depth + 1);
+            $nested = countSpfLookups($m[2], $depth + 1);
+            if ($nested === null) {
+                return null;
+            }
+            $lookups += 1 + $nested;
         } elseif (preg_match('/^(a|mx|ptr|exists)(:|\/|$)/', $mech)) {
             $lookups += 1;
         }
@@ -212,10 +268,90 @@ function countSpfLookups(string $domain, int $depth = 0): int
     return $lookups;
 }
 
+/**
+ * Fetch several URLs in parallel. $requests is key => [url, curl options].
+ * Requests that get no usable answer are retried once; a 429 waits out
+ * rdap.org's limit of 10 requests per 10 seconds first.
+ * Returns key => ['code', 'redirect', 'body', 'error']; code is 0 if nothing answered.
+ */
+function fetchUrls(array $requests): array
+{
+    $results = [];
+    $pending = $requests;
+    for ($attempt = 1; $attempt <= 2 && !empty($pending); $attempt++) {
+        $mh = curl_multi_init();
+        $handles = [];
+        foreach ($pending as $key => [$url, $options]) {
+            $handles[$key] = curl_init($url);
+            curl_setopt_array($handles[$key], $options + [CURLOPT_RETURNTRANSFER => true]);
+            curl_multi_add_handle($mh, $handles[$key]);
+        }
+        do {
+            $status = curl_multi_exec($mh, $active);
+            if ($active) {
+                curl_multi_select($mh);
+            }
+        } while ($active && $status === CURLM_OK);
 
+        $errors = [];
+        while ($info = curl_multi_info_read($mh)) {
+            $errors[array_search($info['handle'], $handles, true)] = $info['result'];
+        }
+        $rateLimited = false;
+        foreach ($handles as $key => $ch) {
+            $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $errno = $errors[$key] ?? CURLE_OK;
+            $results[$key] = [
+                'code' => $code,
+                'redirect' => curl_getinfo($ch, CURLINFO_REDIRECT_URL), // false when there is none, as in stored baselines
+                'body' => (string) curl_multi_getcontent($ch),
+                'error' => $errno !== CURLE_OK ? (string) curl_strerror($errno) : '',
+            ];
+            $retry = $code === 0 || ($key === 'rdap' && ($code === 429 || $code >= 500));
+            $rateLimited = $rateLimited || ($retry && $code === 429);
+            if (!$retry) {
+                unset($pending[$key]);
+            }
+            curl_multi_remove_handle($mh, $ch);
+        }
+        curl_multi_close($mh);
+        if ($attempt < 2 && !empty($pending)) {
+            sleep($rateLimited ? 10 : 1);
+        }
+    }
+    return $results;
+}
+
+/** Can this server reach the internet at all? Tells "the site is down" apart from "we are offline". */
+function watchdogIsOnline(): bool
+{
+    foreach (['www.cloudflare.com', 'www.google.com'] as $host) {
+        $socket = @stream_socket_client("tcp://$host:443", $errno, $errstr, 4);
+        if ($socket) {
+            fclose($socket);
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Take a snapshot of a domain. Parts that could not be fetched are listed in
+ * 'unverified'; pass the result through fillGaps() before storing or comparing it.
+ */
 function gatherState(PDO $db, string $domain, string $dkimSelector, int $domainId): array
 {
     $ua = "Mozilla/5.0 (compatible; DomainWatchdog/2.0)";
+
+    // Parts we failed to fetch, as opposed to parts that are genuinely empty
+    $unverified = [];
+    $lookup = function (string $part, string $name, int $type) use (&$unverified): array {
+        $records = dnsLookup($name, $type);
+        if ($records === null) {
+            $unverified[] = $part;
+        }
+        return $records ?? [];
+    };
 
     // 1. DNS & Email Security Records
     $dns = [];
@@ -227,23 +363,25 @@ function gatherState(PDO $db, string $domain, string $dkimSelector, int $domainI
         "CAA" => DNS_CAA,
     ];
     foreach ($types as $name => $type) {
-        $res = @dns_get_record($domain, $type) ?: [];
+        $res = $lookup("dns.$name", $domain, $type);
         foreach ($res as &$r) {
             unset($r["ttl"]);
         }
+        unset($r);
         sort($res);
         $dns[$name] = $res;
     }
 
     // DNSSEC (DS record check via DNS_ANY or raw query fallback)
-    $ds = defined("DNS_DS") ? (@dns_get_record($domain, DNS_DS) ?: []) : [];
+    $ds = defined("DNS_DS") ? $lookup("dns.DNSSEC_DS", $domain, DNS_DS) : [];
     foreach ($ds as &$r) {
         unset($r["ttl"]);
     }
+    unset($r);
     $dns["DNSSEC_DS"] = $ds;
 
     // TXT-based Email Security
-    $txt = @dns_get_record($domain, DNS_TXT) ?: [];
+    $txt = $lookup("dns.SPF", $domain, DNS_TXT);
     $dns["SPF"] = array_values(
         array_filter(
             array_column($txt, "txt"),
@@ -251,17 +389,27 @@ function gatherState(PDO $db, string $domain, string $dkimSelector, int $domainI
         ),
     );
 
-    $dns["SPF_LOOKUPS"] = !empty($dns["SPF"]) ? countSpfLookups($domain) : 0;
+    $spfLookups = in_array("dns.SPF", $unverified, true)
+        ? null
+        : (!empty($dns["SPF"]) ? countSpfLookups($domain) : 0);
+    if ($spfLookups === null) {
+        $unverified[] = "dns.SPF_LOOKUPS";
+    }
+    $dns["SPF_LOOKUPS"] = $spfLookups ?? 0;
 
     $dns["DMARC"] = array_column(
-        @dns_get_record("_dmarc.$domain", DNS_TXT) ?: [],
+        $lookup("dns.DMARC", "_dmarc.$domain", DNS_TXT),
         "txt",
     );
-    $fetchDkim = function (string $selector) use ($domain): array {
+    $dkimFailed = false;
+    $fetchDkim = function (string $selector) use ($domain, &$dkimFailed): array {
         // Query TXT and CNAME in a single call
-        $records = @dns_get_record("{$selector}._domainkey.$domain", DNS_TXT | DNS_CNAME) ?: [];
+        $records = dnsLookup("{$selector}._domainkey.$domain", DNS_TXT | DNS_CNAME);
+        if ($records === null) {
+            $dkimFailed = true;
+        }
         $found = [];
-        foreach ($records as $r) {
+        foreach ($records ?? [] as $r) {
             if (($r["type"] ?? "") === "TXT" && !empty($r["txt"])) {
                 $found[] = $r["txt"];
             } elseif (($r["type"] ?? "") === "CNAME" && !empty($r["target"])) {
@@ -274,7 +422,7 @@ function gatherState(PDO $db, string $domain, string $dkimSelector, int $domainI
     $dns["DKIM"] = $fetchDkim($dkimSelector);
 
     // Only auto-discover if using the default placeholder selector
-    if (empty($dns["DKIM"]) && ($dkimSelector === "default" || $dkimSelector === "")) {
+    if (empty($dns["DKIM"]) && !$dkimFailed && ($dkimSelector === "default" || $dkimSelector === "")) {
         // Prioritize selectors based on detected MX records to find a match on the 1st try
         $mxTargets = strtolower(implode(" ", array_column($dns["MX"], "target")));
         $priority = [];
@@ -308,16 +456,20 @@ function gatherState(PDO $db, string $domain, string $dkimSelector, int $domainI
         }
     }
 
+    if (empty($dns["DKIM"]) && $dkimFailed) {
+        $unverified[] = "dns.DKIM";
+    }
+
     $dns["MTA_STS"] = array_column(
-        @dns_get_record("_mta-sts.$domain", DNS_TXT) ?: [],
+        $lookup("dns.MTA_STS", "_mta-sts.$domain", DNS_TXT),
         "txt",
     );
     $dns["TLS_RPT"] = array_column(
-        @dns_get_record("_smtp._tls.$domain", DNS_TXT) ?: [],
+        $lookup("dns.TLS_RPT", "_smtp._tls.$domain", DNS_TXT),
         "txt",
     );
     $dns["BIMI"] = array_column(
-        @dns_get_record("default._bimi.$domain", DNS_TXT) ?: [],
+        $lookup("dns.BIMI", "default._bimi.$domain", DNS_TXT),
         "txt",
     );
 
@@ -325,14 +477,22 @@ function gatherState(PDO $db, string $domain, string $dkimSelector, int $domainI
     $context = stream_context_create([
         "ssl" => ["capture_peer_cert" => true, "verify_peer" => false],
     ]);
-    $client = @stream_socket_client(
-        "ssl://{$domain}:443",
-        $errno,
-        $errstr,
-        8,
-        STREAM_CLIENT_CONNECT,
-        $context,
-    );
+    for ($attempt = 1; $attempt <= 2; $attempt++) {
+        $client = @stream_socket_client(
+            "ssl://{$domain}:443",
+            $errno,
+            $errstr,
+            8,
+            STREAM_CLIENT_CONNECT,
+            $context,
+        );
+        if ($client) {
+            break;
+        }
+        if ($attempt < 2) {
+            sleep(1);
+        }
+    }
     if ($client) {
         $params = stream_context_get_params($client);
         $meta = stream_get_meta_data($client);
@@ -353,80 +513,41 @@ function gatherState(PDO $db, string $domain, string $dkimSelector, int $domainI
             "cipher" => $meta["crypto"]["cipher_name"] ?? "Unknown",
         ];
     } else {
-        $ssl = ["error" => "SSL Failed: $errstr"];
+        $ssl = ["error" => "SSL Failed: " . ($errstr ?: "no TLS connection on port 443")];
     }
 
-    // 3. HTTP -> HTTPS Redirect Check
-    // 3, 4 & 5. Parallel HTTP, HTTPS, and security.txt Checks
-    $mh = curl_multi_init();
-
-    $chHttp = curl_init("http://$domain");
-    curl_setopt_array($chHttp, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_HEADER => true,
-        CURLOPT_NOBODY => true,
-        CURLOPT_FOLLOWLOCATION => false,
-        CURLOPT_USERAGENT => $ua,
-        CURLOPT_TIMEOUT => 6,
+    // 3, 4 & 5. Parallel HTTP, HTTPS, security.txt and registration (RDAP) checks
+    $headOnly = [CURLOPT_NOBODY => true, CURLOPT_USERAGENT => $ua];
+    $responses = fetchUrls([
+        "http" => ["http://$domain", $headOnly + [CURLOPT_HEADER => true, CURLOPT_TIMEOUT => 6]],
+        "https" => ["https://$domain", $headOnly + [CURLOPT_HEADER => true, CURLOPT_TIMEOUT => 8]],
+        "sec" => [
+            "https://$domain/.well-known/security.txt",
+            $headOnly + [CURLOPT_FOLLOWLOCATION => true, CURLOPT_TIMEOUT => 5],
+        ],
+        "rdap" => [
+            "https://rdap.org/domain/" . urlencode($domain),
+            [CURLOPT_USERAGENT => $ua, CURLOPT_FOLLOWLOCATION => true, CURLOPT_TIMEOUT => 10],
+        ],
     ]);
+    $httpCode = $responses["http"]["code"];
+    $httpsCode = $responses["https"]["code"];
+    $response = $responses["https"]["body"];
+    $secTxtCode = $responses["sec"]["code"];
+    if ($secTxtCode === 0 || $secTxtCode === 429 || $secTxtCode >= 500) {
+        $unverified[] = "web.security_txt";
+    }
 
-    $chHttps = curl_init("https://$domain");
-    curl_setopt_array($chHttps, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_HEADER => true,
-        CURLOPT_NOBODY => true,
-        CURLOPT_FOLLOWLOCATION => false,
-        CURLOPT_USERAGENT => $ua,
-        CURLOPT_TIMEOUT => 8,
-    ]);
-
-    $chSec = curl_init("https://$domain/.well-known/security.txt");
-    curl_setopt_array($chSec, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_NOBODY => true,
-        CURLOPT_FOLLOWLOCATION => true,
-        CURLOPT_USERAGENT => $ua,
-        CURLOPT_TIMEOUT => 5,
-    ]);
-
-    $chRdap = curl_init("https://rdap.org/domain/" . urlencode($domain));
-    curl_setopt_array($chRdap, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_FOLLOWLOCATION => true,
-        CURLOPT_USERAGENT => $ua,
-        CURLOPT_TIMEOUT => 6,
-    ]);
-    curl_multi_add_handle($mh, $chRdap);
-
-    curl_multi_add_handle($mh, $chHttp);
-    curl_multi_add_handle($mh, $chHttps);
-    curl_multi_add_handle($mh, $chSec);
-
-    do {
-        $status = curl_multi_exec($mh, $active);
-        if ($active) {
-            curl_multi_select($mh);
-        }
-    } while ($active && $status === CURLM_OK);
-
-    // Extract HTTP redirect results
-    $httpCode = curl_getinfo($chHttp, CURLINFO_HTTP_CODE);
-    $httpRedirect = curl_getinfo($chHttp, CURLINFO_REDIRECT_URL);
-
-    // Extract HTTPS headers & status
-    $response = curl_multi_getcontent($chHttps);
-    $httpsCode = curl_getinfo($chHttps, CURLINFO_HTTP_CODE);
-    $httpsRedirect = curl_getinfo($chHttps, CURLINFO_REDIRECT_URL);
-
-    // Extract security.txt status
-    $secTxtCode = curl_getinfo($chSec, CURLINFO_HTTP_CODE);
-
-    $rdapRaw = curl_multi_getcontent($chRdap);
-    $rdapCode = curl_getinfo($chRdap, CURLINFO_HTTP_CODE);
+    // Nothing answered: if this server is offline, that says nothing about the domain
+    if ((isset($ssl["error"]) || $httpCode === 0 || $httpsCode === 0) && !watchdogIsOnline()) {
+        if (isset($ssl["error"])) $unverified[] = "ssl";
+        if ($httpCode === 0) $unverified[] = "web.http";
+        if ($httpsCode === 0) $unverified[] = "web.https";
+    }
 
     $registration = [];
-    if ($rdapCode === 200 && $rdapRaw) {
-        $rdap = json_decode($rdapRaw, true);
+    if ($responses["rdap"]["code"] === 200) {
+        $rdap = json_decode($responses["rdap"]["body"], true);
         foreach ($rdap['events'] ?? [] as $ev) {
             if (($ev['eventAction'] ?? '') === 'expiration' && !empty($ev['eventDate'])) {
                 $expTs = strtotime($ev['eventDate']);
@@ -441,16 +562,13 @@ function gatherState(PDO $db, string $domain, string $dkimSelector, int $domainI
         }
     }
 
-    curl_multi_remove_handle($mh, $chRdap);
-
-    // Clean up multi handles
-    foreach ([$chHttp, $chHttps, $chSec] as $ch) {
-        curl_multi_remove_handle($mh, $ch);
+    // Registries don't un-publish expiry dates, so a missing one is always a lookup problem
+    if (empty($registration)) {
+        $unverified[] = "registration";
     }
-    curl_multi_close($mh);
 
     $headers = [];
-    if ($response !== false && $response !== "") {
+    if ($response !== "") {
         $watch = [
             "server",
             "strict-transport-security",
@@ -491,12 +609,14 @@ function gatherState(PDO $db, string $domain, string $dkimSelector, int $domainI
         "reputation" => $reputation,
         "web" => [
             "http_status" => $httpCode,
-            "http_redirect" => $httpRedirect,
+            "http_redirect" => $responses["http"]["redirect"],
             "status_code" => $httpsCode,
-            "redirect" => $httpsRedirect,
+            "redirect" => $responses["https"]["redirect"],
             "security_txt" => $secTxtCode === 200,
             "headers" => $headers,
+            "https_error" => $responses["https"]["error"],
         ],
+        "unverified" => $unverified,
     ];
 }
 
@@ -1083,6 +1203,156 @@ function evaluateDomainHealth(array $state, string $domain = ""): array
         "checks" => $checks,
     ];
 }
+/**
+ * True if a stored snapshot never managed to fetch this part, so it holds no real value.
+ * Snapshots from before 'unverified' existed can only be judged by what is missing.
+ */
+function isPartUnknown(array $state, string $part): bool
+{
+    if (($state["unverified"][$part] ?? "") === "unknown") {
+        return true;
+    }
+    return match ($part) {
+        "registration" => empty($state["registration"]["expires_at"]),
+        "ssl" => empty($state["ssl"]["valid_to"]),
+        default => !isset($state[strtok($part, ".")]),
+    };
+}
+
+/** Copy one part of a snapshot (see SNAPSHOT_PARTS) from $from into $to. */
+function copyPart(array $from, array $to, string $part): array
+{
+    foreach (SNAPSHOT_PARTS[$part][1] as [$section, $field]) {
+        if ($field === null) {
+            $to[$section] = $from[$section] ?? [];
+        } elseif (array_key_exists($field, $from[$section] ?? [])) {
+            $to[$section][$field] = $from[$section][$field];
+        }
+    }
+    return $to;
+}
+
+/**
+ * Replace the parts of a fresh snapshot that could not be fetched with their last known
+ * values, so a failed lookup never looks like something was removed.
+ * 'unverified' becomes part => 'stale' (last known value kept) or 'unknown' (never fetched).
+ */
+function fillGaps(array $current, array $latest, array $baseline): array
+{
+    // Older snapshots stored failed lookups as empty values, so only the approved baseline is trusted then
+    $sources = isset($latest["unverified"]) ? [$latest, $baseline] : [$baseline];
+    $lastKnown = function (string $part) use ($sources): ?array {
+        foreach ($sources as $source) {
+            if (!isPartUnknown($source, $part)) {
+                return $source;
+            }
+        }
+        return null;
+    };
+
+    $marks = [];
+    foreach ($current["unverified"] as $part) {
+        $source = $lastKnown($part);
+        $marks[$part] = $source ? "stale" : "unknown";
+        if ($source) {
+            $current = copyPart($source, $current, $part);
+        }
+    }
+
+    // The site itself is down: keep that visible, but hold on to the details we can't see right now
+    if (isset($current["ssl"]["error"]) && ($source = $lastKnown("ssl"))) {
+        $current["ssl"] = ["error" => $current["ssl"]["error"]] + $source["ssl"];
+        $marks["ssl"] ??= "stale";
+    }
+    foreach (["web.http" => "http_status", "web.https" => "status_code"] as $part => $statusField) {
+        if ($current["web"][$statusField] === 0 && ($source = $lastKnown($part))) {
+            $before = $current["web"];
+            $current = copyPart($source, $current, $part);
+            $current["web"][$statusField] = 0;
+            if ($current["web"] !== $before) {
+                $marks[$part] ??= "stale";
+            }
+        }
+    }
+
+    // Countdowns keep running on carried-over dates
+    foreach (["ssl" => "valid_to", "registration" => "expires_at"] as $section => $field) {
+        if (isset($marks[$section]) && !empty($current[$section][$field])) {
+            $current[$section]["days_left"] = (int) floor((strtotime($current[$section][$field]) - time()) / 86400);
+        }
+    }
+
+    // A blocklist that didn't answer hasn't delisted anything
+    if ($source = $lastKnown("reputation")) {
+        $checks = [];
+        foreach ($current["reputation"]["checks"] as $c) {
+            $checks["{$c['list']}: {$c['target']}"] = $c;
+        }
+        $ipsComplete = $current["reputation"]["ips_complete"] && !isset($marks["dns.A"]) && !isset($marks["dns.MX"]);
+        foreach ($source["reputation"]["listed_on"] ?? [] as $entry) {
+            $result = $checks[$entry]["result"] ?? ($ipsComplete ? "clean" : "error");
+            if ($result === "error") {
+                [$list, $target] = explode(": ", $entry, 2);
+                $checks[$entry] = ["list" => $list, "target" => $target, "result" => "listed", "codes" => []];
+                $current["reputation"]["listed_on"][] = $entry;
+            }
+        }
+        $current["reputation"]["checks"] = array_values($checks);
+        sort($current["reputation"]["listed_on"]);
+    }
+
+    $current["unverified"] = $marks;
+    return $current;
+}
+
+/** Give a baseline its first real value for any part it never managed to fetch. */
+function completeBaseline(array $baseline, array $current): array
+{
+    foreach (array_keys(SNAPSHOT_PARTS) as $part) {
+        if (isPartUnknown($baseline, $part) && !isPartUnknown($current, $part)) {
+            $baseline = copyPart($current, $baseline, $part);
+            unset($baseline["unverified"][$part]);
+        }
+    }
+    return $baseline;
+}
+
+/** Labels of the parts showing last known values because the latest check couldn't fetch them. */
+function staleParts(array $state): array
+{
+    $stale = array_keys(array_filter($state["unverified"] ?? [], fn($mark) => $mark === "stale"));
+    return array_map(fn($part) => SNAPSHOT_PARTS[$part][0] ?? $part, $stale);
+}
+
+/** Describe what changed since the baseline, reporting an outage as one line instead of many "removed" ones. */
+function compareToBaseline(array $baseline, array $current): array
+{
+    $diffs = [];
+    $sslDown = isset($current["ssl"]["error"]) && !isset($baseline["ssl"]["error"]);
+    $httpsDown = ($current["web"]["status_code"] ?? null) === 0 && ($baseline["web"]["status_code"] ?? 0) !== 0;
+    if ($sslDown || $httpsDown) {
+        $reason = $sslDown ? $current["ssl"]["error"] : ($current["web"]["https_error"] ?? "");
+        $diffs[] = "[UNREACHABLE] https: " . ($reason ?: "no response");
+    }
+    if ($httpsDown) {
+        $current["web"]["status_code"] = $baseline["web"]["status_code"];
+    }
+    if (($current["web"]["http_status"] ?? null) === 0 && ($baseline["web"]["http_status"] ?? 0) !== 0) {
+        $diffs[] = "[UNREACHABLE] http: no response on port 80";
+        $current["web"]["http_status"] = $baseline["web"]["http_status"];
+    }
+    foreach ([&$baseline, &$current] as &$state) {
+        unset(
+            $state["unverified"],
+            $state["ssl"]["error"],
+            $state["web"]["https_error"],
+            $state["reputation"]["ips_complete"],
+        );
+    }
+    unset($state);
+    return array_merge($diffs, findDifferences($baseline, $current));
+}
+
 function findDifferences(array $old, array $new, string $path = ""): array
 {
     // Ignore volatile fields like days_left in baseline diffing so daily countdowns don't trigger alerts
@@ -1154,6 +1424,9 @@ function runCheckForDomain(PDO $db, int $domainId): void
         return;
     }
     $current = gatherState($db, $row["domain"], $row["dkim_selector"], $domainId);
+    $baseline = json_decode($row["baseline_json"] ?? "", true) ?: [];
+    $latest = json_decode($row["latest_json"] ?? "", true) ?: [];
+    $current = fillGaps($current, $latest, $baseline);
     $currentJson = json_encode($current, JSON_PRETTY_PRINT);
     if (empty($row["baseline_json"])) {
         $upd = $db->prepare(
@@ -1162,15 +1435,18 @@ function runCheckForDomain(PDO $db, int $domainId): void
         $upd->execute([$currentJson, $currentJson, $domainId]);
         return;
     }
-    $baseline = json_decode($row["baseline_json"], true);
-    // Baselines taken before reputation checks existed: adopt the current
-    // reputation silently so the upgrade doesn't fire an alert for every domain.
-    if (!isset($baseline["reputation"]) && isset($current["reputation"])) {
-        $baseline["reputation"] = $current["reputation"];
+    // Fill in anything the baseline never captured without alerting: lookups that failed when it
+    // was taken, and reputation for baselines from before those checks existed.
+    $completed = completeBaseline($baseline, $current);
+    if (!isset($completed["reputation"])) {
+        $completed["reputation"] = $current["reputation"];
+    }
+    if ($completed !== $baseline) {
+        $baseline = $completed;
         $db->prepare("UPDATE domains SET baseline_json = ? WHERE id = ?")
             ->execute([json_encode($baseline, JSON_PRETTY_PRINT), $domainId]);
     }
-    $diffs = findDifferences($baseline, $current);
+    $diffs = compareToBaseline($baseline, $current);
     if (!empty($diffs)) {
         $report = implode("\n\n", $diffs);
         $db->prepare(
