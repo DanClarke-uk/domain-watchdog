@@ -14,6 +14,10 @@ Open **Bulk add domains** on the dashboard and paste a list, one domain per line
 
 Domains already on the list are left unchanged, and anything that isn't a valid domain is reported and skipped. The dashboard then runs the first checks one at a time while the page is open. If you close it early, the rest are picked up by the daily run, or press **Check now** next time.
 
+## Running checks
+
+**Run All Checks**, the **Check** button on each row and the first check of a new domain all run in the background, one domain at a time, with a progress bar. Each row updates as its check finishes, and the totals, alerts and sort order update at the end. Keep the page open until it finishes: closing it drops the domains still waiting.
+
 ## Failed lookups
 
 A lookup that fails (DNS timeout, RDAP rate limit, blocklist not answering) is retried once. If it still fails, the last known value is kept, no change alert is raised, and the domain's report page lists what couldn't be refreshed. A record that DNS confirms is gone still alerts as removed.

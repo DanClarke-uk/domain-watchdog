@@ -29,7 +29,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $stmt = $db->prepare("INSERT OR IGNORE INTO domains (domain, dkim_selector, group_id) VALUES (?, ?, ?)");
             $stmt->execute([$domain, $dkim, $groupIdOrNull($_POST['group_id'] ?? null)]);
             if ($stmt->rowCount() > 0) {
-                runCheckForDomain($db, (int)$db->lastInsertId());
+                setFlash(['added' => 1, 'start_checks' => true]);   // the browser then runs the first check
             } else {
                 setFlash(['existing' => [$domain]]);
             }
@@ -181,7 +181,7 @@ function h($v): string
 
     <!-- Header: title, summary pills, run all -->
     <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
-        <div class="flex flex-wrap items-center gap-2">
+        <div data-live="summary" class="flex flex-wrap items-center gap-2">
             <h1 class="text-xl font-bold text-white mr-2">Domain Watchdog</h1>
             <span class="text-xs bg-slate-800 border border-slate-700 rounded-full px-2.5 py-1 text-slate-300"><?= count($all) ?> domains</span>
             <span class="text-xs bg-slate-800 border border-slate-700 rounded-full px-2.5 py-1 text-slate-300">
@@ -269,8 +269,12 @@ function h($v): string
     <div id="checks" data-start="<?= !empty($flash['start_checks']) ? '1' : '' ?>"
          data-all="<?= $forRunner($all) ?>" data-unchecked="<?= $forRunner($unchecked) ?>" <?= empty($unchecked) ? 'hidden' : '' ?>
          class="flex flex-wrap items-center gap-3 bg-blue-950/40 border border-blue-900 rounded-lg px-3 py-2 text-sm text-blue-200">
-        <span id="checks-text" class="flex-1" role="status"><?= count($unchecked) ?> domain<?= count($unchecked) === 1 ? '' : 's' ?> waiting for a first check.</span>
+        <span id="checks-text" class="flex-1 min-w-0 break-words" role="status"><?= count($unchecked) ?> domain<?= count($unchecked) === 1 ? '' : 's' ?> waiting for a first check.</span>
         <button type="button" id="checks-first" class="bg-blue-600 hover:bg-blue-500 text-white text-xs px-3 py-1.5 rounded font-medium">Check now</button>
+        <div id="checks-bar" role="progressbar" aria-label="Domain checks" aria-valuemin="0" hidden
+             class="basis-full h-2 bg-slate-800 rounded-full overflow-hidden">
+            <div class="h-full w-0 bg-blue-500 rounded-full transition-all duration-500"></div>
+        </div>
     </div>
     <?php endif; ?>
 
@@ -278,6 +282,7 @@ function h($v): string
     <div class="flex flex-wrap items-center gap-2">
         <a href="<?= h(qs(['group' => 'all'])) ?>"
            class="text-xs rounded-full px-3 py-1 border <?= $filter === 'all' ? 'bg-blue-600 border-blue-500 text-white' : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700' ?>">All</a>
+        <div data-live="groups" class="contents">
         <?php
         // Worst groups first so problems stand out
         usort($groupRows, fn($a, $b) => ($a['score'] ?? 101) <=> ($b['score'] ?? 101));
@@ -299,6 +304,7 @@ function h($v): string
             </span>
         </a>
         <?php endforeach; ?>
+        </div>
 
         <form method="POST" class="inline-flex gap-1">
             <input type="hidden" name="action" value="add_group">
@@ -335,8 +341,7 @@ function h($v): string
         <?php endif; ?>
     </div>
 
-    <?php if (!empty($alerts)): ?>
-    <div class="bg-red-950/50 border border-red-800 rounded-lg p-3 space-y-2">
+    <div data-live="alerts" <?= empty($alerts) ? 'hidden' : '' ?> class="bg-red-950/50 border border-red-800 rounded-lg p-3 space-y-2">
         <h2 class="text-red-400 text-sm font-semibold">⚠️ Unacknowledged changes (<?= count($alerts) ?>)</h2>
         <?php foreach ($alerts as $alert):
             $changeCount = count(preg_split('/\n\n(?=\[)/', trim($alert['diff_summary'])));
@@ -358,9 +363,8 @@ function h($v): string
         </details>
         <?php endforeach; ?>
     </div>
-    <?php endif; ?>
 
-    <div class="space-y-2">
+    <div data-live="domains" class="space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
             <div>
                 Showing <?= count($domains) ?> of <?= count($all) ?>
@@ -402,7 +406,7 @@ function h($v): string
                         default => 'border-l-4 border-l-transparent',
                     };
                 ?>
-                <tr class="hover:bg-slate-800/30 <?= $rowAccent ?>">
+                <tr data-domain="<?= $d['id'] ?>" class="hover:bg-slate-800/30 <?= $rowAccent ?>">
                     <td class="p-4 font-medium text-white">
                         <a href="/domain.php?id=<?= $d['id'] ?>" class="text-blue-400 hover:text-blue-300 hover:underline font-semibold">
                             <?= h($d['domain']) ?>
@@ -457,11 +461,11 @@ function h($v): string
                     <td class="p-4 text-slate-400 text-xs"><?= $d['last_checked'] ?? 'Never' ?></td>
                     <td class="p-4 text-right space-x-2 whitespace-nowrap">
                         <a href="/domain.php?id=<?= $d['id'] ?>" class="text-xs bg-slate-800 hover:bg-slate-700 px-2.5 py-1.5 rounded inline-block">Report</a>
-                        <form method="POST" class="inline">
+                        <form method="POST" class="inline" data-check="<?= h($d['domain']) ?>">
                             <input type="hidden" name="action" value="check">
                             <input type="hidden" name="id" value="<?= $d['id'] ?>">
                             <input type="hidden" name="return_to" value="<?= h($returnTo) ?>">
-                            <button class="text-xs bg-blue-900/60 hover:bg-blue-800 text-blue-200 px-2.5 py-1.5 rounded">Check</button>
+                            <button class="text-xs bg-blue-900/60 hover:bg-blue-800 disabled:opacity-60 text-blue-200 px-2.5 py-1.5 rounded">Check</button>
                         </form>
                         <form method="POST" class="inline" onsubmit="return confirm('Remove this domain?');">
                             <input type="hidden" name="action" value="delete">
@@ -488,49 +492,137 @@ function h($v): string
 (() => {
     const box = document.getElementById('checks');
     const text = document.getElementById('checks-text');
+    const bar = document.getElementById('checks-bar');
     const firstButton = document.getElementById('checks-first');
     const runAll = document.getElementById('run-all');
-    const all = JSON.parse(box.dataset.all);
-    const unchecked = JSON.parse(box.dataset.unchecked);
+    const runAllButton = runAll.querySelector('button');
     // Each check makes one rdap.org request, and rdap.org allows 10 every 10 seconds
     const MIN_GAP_MS = 1200;
 
-    // One request per domain, so a long list can't hit PHP's time limit
-    async function run(domains) {
-        box.hidden = false;
-        firstButton.hidden = true;
-        runAll.querySelector('button').disabled = true;
-        const failed = [];
-        for (const [i, d] of domains.entries()) {
-            text.textContent = `Checking ${i + 1} of ${domains.length}: ${d.domain}. Keep this page open.`;
-            const gap = new Promise(resolve => setTimeout(resolve, MIN_GAP_MS));
-            try {
-                const res = await fetch('/', {
-                    method: 'POST',
-                    body: new URLSearchParams({action: 'check', id: d.id}),
-                    redirect: 'manual',
-                });
-                // A finished check answers with a redirect; anything else is an error page
-                if (res.type !== 'opaqueredirect') failed.push(d.domain);
-            } catch {
-                failed.push(d.domain);
-            }
-            await gap;
-        }
-        if (failed.length === 0) {
-            location.replace(location.href);
-            return;
-        }
-        runAll.querySelector('button').disabled = false;
-        text.textContent = `Checks finished. Couldn't check: ${failed.join(', ')}. Reload the page to see the rest.`;
+    const queue = [];   // domains still to check, including the one being checked
+    let done = 0, failed = [], running = false;
+
+    const findRow = (root, id) => root.querySelector(`tr[data-domain="${id}"]`);
+
+    function markRow(id, label) {
+        const button = findRow(document, id)?.querySelector('[data-check] button');
+        if (!button) return;
+        button.disabled = true;
+        button.textContent = label;
     }
 
-    firstButton.addEventListener('click', () => run(unchecked));
-    runAll.addEventListener('submit', event => {
-        event.preventDefault();
-        run(all);
+    function showProgress() {
+        const total = done + queue.length;
+        const fill = bar.firstElementChild;
+        bar.hidden = false;
+        bar.setAttribute('aria-valuemax', total);
+        // A single check has no steps to count, so its bar pulses instead of filling
+        const single = total === 1 && queue.length > 0;
+        if (single) bar.removeAttribute('aria-valuenow');
+        else bar.setAttribute('aria-valuenow', done);
+        fill.classList.toggle('animate-pulse', single);
+        fill.style.width = single ? '100%' : `${done / total * 100}%`;
+        if (queue.length === 0) return;
+        text.textContent = single
+            ? `Checking ${queue[0].domain}…`
+            : `Checking ${done + 1} of ${total}: ${queue[0].domain}. Keep this page open.`;
+    }
+
+    // Runs one check. The answer redirects to this page, so it also brings the updated results.
+    async function check(d) {
+        try {
+            const res = await fetch('/', {
+                method: 'POST',
+                body: new URLSearchParams({action: 'check', id: d.id, return_to: location.pathname + location.search}),
+            });
+            if (!res.ok || !res.redirected) return null;
+            const page = new DOMParser().parseFromString(await res.text(), 'text/html');
+            return page.querySelector('[data-live="domains"]') ? page : null;
+        } catch {
+            return null;
+        }
+    }
+
+    function showResults(page) {
+        for (const region of document.querySelectorAll('[data-live]')) {
+            const fresh = page.querySelector(`[data-live="${region.dataset.live}"]`);
+            if (!fresh) continue;
+            // Don't close something being read if nothing in it changed
+            if (region.querySelector('details[open]') && region.textContent === fresh.textContent) continue;
+            region.replaceWith(fresh);
+        }
+        box.dataset.unchecked = page.getElementById('checks')?.dataset.unchecked ?? '[]';
+    }
+
+    // One request per domain, so a long list can't hit PHP's time limit
+    async function run(domains) {
+        for (const d of domains) {
+            if (queue.some(q => q.id === d.id)) continue;
+            queue.push(d);
+            markRow(d.id, 'Queued');
+        }
+        if (queue.length === 0) return;
+        if (running) {
+            showProgress();
+            return;
+        }
+
+        running = true;
+        done = 0;
+        failed = [];
+        box.hidden = false;
+        firstButton.hidden = true;
+        runAllButton.disabled = true;
+        let latest = null;
+        while (queue.length > 0) {
+            const d = queue[0];
+            markRow(d.id, 'Checking…');
+            showProgress();
+            const gap = new Promise(resolve => setTimeout(resolve, MIN_GAP_MS));
+            const page = await check(d);
+            if (page) {
+                latest = page;
+                // Update the row in place; sorting and totals wait until the end so rows don't jump about
+                const fresh = findRow(page, d.id);
+                if (fresh) findRow(document, d.id)?.replaceWith(fresh.cloneNode(true));
+            } else {
+                failed.push(d.domain);
+                markRow(d.id, 'Failed');
+            }
+            if (queue.length > 1) await gap;
+            queue.shift();
+            done++;
+        }
+        showProgress();
+        if (latest) showResults(latest);
+        for (const button of document.querySelectorAll('[data-check] button')) {
+            button.disabled = false;
+            button.textContent = 'Check';
+        }
+        running = false;
+        runAllButton.disabled = false;
+        firstButton.hidden = JSON.parse(box.dataset.unchecked).length === 0;
+        text.textContent = failed.length > 0
+            ? `Checks finished. Couldn't check: ${failed.join(', ')}.`
+            : `Finished checking ${done} domain${done === 1 ? '' : 's'}.`;
+    }
+
+    firstButton.addEventListener('click', () => run(JSON.parse(box.dataset.unchecked)));
+    document.addEventListener('submit', event => {
+        const form = event.target;
+        if (form === runAll) {
+            event.preventDefault();
+            run(JSON.parse(box.dataset.all));
+        } else if (form.dataset.check) {
+            event.preventDefault();
+            run([{id: Number(form.elements.id.value), domain: form.dataset.check}]);
+        }
     });
-    if (box.dataset.start) run(unchecked);
+    // Leaving the page drops whatever is still queued
+    window.addEventListener('beforeunload', event => {
+        if (queue.length > 1) event.preventDefault();
+    });
+    if (box.dataset.start) run(JSON.parse(box.dataset.unchecked));
 })();
 </script>
 <?php endif; ?>

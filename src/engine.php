@@ -1481,6 +1481,7 @@ function runCheckForDomain(PDO $db, int $domainId): void
     $stmt = $db->prepare("SELECT * FROM domains WHERE id = ?");
     $stmt->execute([$domainId]);
     $row = $stmt->fetch();
+    $stmt->closeCursor(); // an open read would lock the database against other writes for the whole check
     if (!$row) {
         return;
     }

@@ -8,6 +8,7 @@ $id = filter_input(INPUT_GET, 'id', FILTER_VALIDATE_INT, ['options' => ['min_ran
 if (empty($_SESSION['csrf_token'])) {
     $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
 }
+session_write_close();                 // don't block other pages while a check runs
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && $id > 0) {
     $token = $_POST['csrf_token'] ?? '';
@@ -90,7 +91,7 @@ $badgeStyle = $gradeColors[$audit['grade'] ?? 'F'] ?? $gradeColors['F'];
 <body class="bg-slate-900 text-slate-100 min-h-screen p-6">
 <div class="max-w-5xl mx-auto space-y-8">
     <!-- Top Breadcrumb & Actions -->
-    <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 border-b border-slate-800 pb-6">
+    <div data-live="head" class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 border-b border-slate-800 pb-6">
         <div>
             <a href="/" class="text-xs text-blue-400 hover:underline">&larr; Back to Dashboard</a>
             <h1 class="text-2xl font-bold text-white mt-1"><?= htmlspecialchars($domain['domain']) ?></h1>
@@ -110,21 +111,26 @@ $badgeStyle = $gradeColors[$audit['grade'] ?? 'F'] ?? $gradeColors['F'];
                 </button>
             </form>
             <?php endif; ?>
-            <form method="POST">
+            <form method="POST" id="run-check">
                 <input type="hidden" name="action" value="check">
                 <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8') ?>">
-                <button class="bg-blue-600 hover:bg-blue-500 text-white px-4 py-2 rounded text-sm font-medium">
+                <button class="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white px-4 py-2 rounded text-sm font-medium">
                     Run Check Now
                 </button>
             </form>
         </div>
     </div>
 
-    <?php if ($stale = staleParts($latest)): ?>
-    <div class="bg-amber-950/30 border border-amber-900/50 rounded-xl px-4 py-3 text-sm text-amber-300/90">
+    <!-- Progress of a check started from this page -->
+    <div id="check-progress" hidden class="space-y-2 bg-blue-950/40 border border-blue-900 rounded-lg px-3 py-2 text-sm text-blue-200">
+        <p id="check-text" role="status"></p>
+        <div id="check-bar" role="progressbar" aria-label="Domain check" class="h-2 bg-blue-500 rounded-full animate-pulse"></div>
+    </div>
+
+    <?php $stale = staleParts($latest); ?>
+    <div data-live="stale" <?= $stale ? '' : 'hidden' ?> class="bg-amber-950/30 border border-amber-900/50 rounded-xl px-4 py-3 text-sm text-amber-300/90">
         The last check couldn't fetch: <?= htmlspecialchars(implode(', ', $stale)) ?>. Showing the last known values for these.
     </div>
-    <?php endif; ?>
 
     <!-- Group Assignment -->
     <div class="bg-slate-800/40 border border-slate-800 rounded-xl p-6">
@@ -169,6 +175,7 @@ $badgeStyle = $gradeColors[$audit['grade'] ?? 'F'] ?? $gradeColors['F'];
         </form>
     </div>
 
+    <div data-live="results" class="space-y-8">
     <!-- Score Summary Card -->
     <div class="bg-slate-800/40 border border-slate-800 rounded-xl p-6 flex flex-col sm:flex-row items-center gap-6">
         <div class="w-24 h-24 rounded-2xl border-2 flex flex-col items-center justify-center shrink-0 <?= $badgeStyle ?>">
@@ -233,6 +240,35 @@ $badgeStyle = $gradeColors[$audit['grade'] ?? 'F'] ?? $gradeColors['F'];
         </summary>
         <pre class="mt-4 text-xs bg-black/50 p-4 rounded overflow-auto max-h-96 text-emerald-300"><?= htmlspecialchars($domain['latest_json'] ?? '{}') ?></pre>
     </details>
+    </div>
 </div>
+<script>
+// Run the check in the background, then swap in the new results. Anything typed in the forms is kept.
+document.addEventListener('submit', async event => {
+    const form = event.target;
+    if (form.id !== 'run-check') return;
+    event.preventDefault();
+    const progress = document.getElementById('check-progress');
+    const text = document.getElementById('check-text');
+    const bar = document.getElementById('check-bar');
+    const button = form.querySelector('button');
+    button.disabled = true;
+    progress.hidden = bar.hidden = false;
+    text.textContent = 'Checking DNS, SSL, web and blocklists…';
+    try {
+        const res = await fetch(location.href, {method: 'POST', body: new URLSearchParams(new FormData(form))});
+        const page = new DOMParser().parseFromString(await res.text(), 'text/html');
+        if (!res.ok || !res.redirected || !page.querySelector('[data-live="results"]')) throw new Error('Check failed');
+        for (const region of document.querySelectorAll('[data-live]')) {
+            region.replaceWith(page.querySelector(`[data-live="${region.dataset.live}"]`));
+        }
+        text.textContent = 'Check finished.';
+    } catch {
+        text.textContent = "Couldn't run the check. Reload the page and try again.";
+        button.disabled = false;
+    }
+    bar.hidden = true;
+});
+</script>
 </body>
 </html>
