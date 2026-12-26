@@ -8,6 +8,12 @@ Create groups under **Manage groups** on the dashboard (e.g. one per client or p
 
 The table sorts lowest score first by default (changed domains always on top). Rows below 60% or on a blocklist get a red edge, rows below 80% an amber edge.
 
+## Adding domains in bulk
+
+Open **Bulk add domains** on the dashboard and paste a list, one domain per line or separated by commas. URLs are trimmed to their hostname. To set a DKIM selector for one domain, put it after the domain on the same line (`example.com, google`). The selector and group fields under the list apply to everything else.
+
+Domains already on the list are left unchanged, and anything that isn't a valid domain is reported and skipped. The dashboard then runs the first checks one at a time while the page is open. If you close it early, the rest are picked up by the daily run, or press **Check now** next time.
+
 ## Failed lookups
 
 A lookup that fails (DNS timeout, RDAP rate limit, blocklist not answering) is retried once. If it still fails, the last known value is kept, no change alert is raised, and the domain's report page lists what couldn't be refreshed. A record that DNS confirms is gone still alerts as removed.

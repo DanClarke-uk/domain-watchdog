@@ -106,6 +106,63 @@ function summariseGroup(array $audits): array
 }
 
 /**
+ * Turn user input (a hostname or a pasted URL) into a bare lowercase domain, or null if it isn't one.
+ */
+function normaliseDomain(string $input): ?string
+{
+    $domain = preg_replace('#^[a-z][a-z0-9+.-]*://#i', '', trim($input));
+    $domain = preg_replace('#[/?\#].*$#s', '', $domain);   // path, query, fragment
+    $domain = preg_replace('#:\d+$#', '', $domain);        // port
+    $domain = strtolower(rtrim($domain, '.'));
+    // Accented domains need the intl extension, which the stock PHP image doesn't include
+    if (preg_match('/[^\x00-\x7F]/', $domain) && function_exists('idn_to_ascii')) {
+        $domain = idn_to_ascii($domain) ?: '';
+    }
+    $label = '[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?';
+    // The last label can't be all digits, which also rules out IP addresses
+    $valid = strlen($domain) <= 253 && preg_match("/^($label\.)+(?!\d+$)$label$/D", $domain) === 1;
+    return $valid ? $domain : null;
+}
+
+function isValidDkimSelector(string $selector): bool
+{
+    $label = '[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?';
+    return strlen($selector) <= 255 && preg_match("/^$label(\.$label)*$/iD", $selector) === 1;
+}
+
+/**
+ * Parse a pasted list of domains. Each line holds one or more domains separated by commas,
+ * semicolons or whitespace. A word without a dot after a domain is that domain's DKIM selector.
+ * Returns ['domains' => [domain => selector or null], 'invalid' => [string, ...]].
+ */
+function parseDomainList(string $text): array
+{
+    $domains = [];
+    $invalid = [];
+    foreach (preg_split('/\R/', $text) as $line) {
+        $current = null;   // domain on this line still waiting for a selector
+        foreach (preg_split('/[\s,;]+/', $line, -1, PREG_SPLIT_NO_EMPTY) as $word) {
+            $word = trim($word, "\"'");
+            if ($word === '') {
+                continue;
+            }
+            if ($current !== null && !str_contains($word, '.') && isValidDkimSelector($word)) {
+                $domains[$current] = $word;
+                $current = null;
+                continue;
+            }
+            $current = normaliseDomain($word);
+            if ($current === null) {
+                $invalid[] = $word;
+            } else {
+                $domains[$current] ??= null;
+            }
+        }
+    }
+    return ['domains' => $domains, 'invalid' => array_values(array_unique($invalid))];
+}
+
+/**
  * DNS lookup that tells "no such record" ([]) apart from "the lookup failed" (null).
  * PHP returns false for timeouts and server failures; those get one retry.
  */
