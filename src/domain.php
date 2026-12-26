@@ -34,8 +34,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $id > 0) {
         $db->prepare("UPDATE domains SET group_id = ? WHERE id = ?")->execute([$gid > 0 ? $gid : null, $id]);
     } elseif ($action === 'update_selector') {
         $selector = trim((string)($_POST['dkim_selector'] ?? ''));
-        $validSelector = preg_match('/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/i', $selector) === 1;
-        if ($selector !== '' && strlen($selector) <= 255 && $validSelector) {
+        if (isValidDkimSelector($selector)) {
             $db->prepare("UPDATE domains SET dkim_selector = ? WHERE id = ?")->execute([$selector, $id]);
         }
     }

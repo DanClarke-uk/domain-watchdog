@@ -1,6 +1,17 @@
 <?php
 require_once __DIR__ . '/engine.php';
+session_start();
+$flash = $_SESSION['flash'] ?? null;   // one-off result message from the previous action
+unset($_SESSION['flash']);
+session_write_close();                 // don't block other pages while checks run
 $db = getDb();
+
+function setFlash(array $flash): void
+{
+    session_start();
+    $_SESSION['flash'] = $flash;
+    session_write_close();
+}
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $action = $_POST['action'] ?? '';
@@ -10,13 +21,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     };
 
     if ($action === 'add' && !empty($_POST['domain'])) {
-        $domain = strtolower(trim(preg_replace('#^https?://#', '', $_POST['domain']), '/'));
-        $dkim = trim($_POST['dkim_selector'] ?: 'default');
-        $stmt = $db->prepare("INSERT OR IGNORE INTO domains (domain, dkim_selector, group_id) VALUES (?, ?, ?)");
-        $stmt->execute([$domain, $dkim, $groupIdOrNull($_POST['group_id'] ?? null)]);
-        if ($id = $db->lastInsertId()) {
-            runCheckForDomain($db, (int)$id);
+        $domain = normaliseDomain($_POST['domain']);
+        if ($domain === null) {
+            setFlash(['invalid' => [trim($_POST['domain'])]]);
+        } else {
+            $dkim = trim($_POST['dkim_selector'] ?? '') ?: 'default';
+            $stmt = $db->prepare("INSERT OR IGNORE INTO domains (domain, dkim_selector, group_id) VALUES (?, ?, ?)");
+            $stmt->execute([$domain, $dkim, $groupIdOrNull($_POST['group_id'] ?? null)]);
+            if ($stmt->rowCount() > 0) {
+                runCheckForDomain($db, (int)$db->lastInsertId());
+            } else {
+                setFlash(['existing' => [$domain]]);
+            }
         }
+    } elseif ($action === 'bulk_add') {
+        // Only saves the domains. The browser then checks them one at a time, so a long list can't time out.
+        $list = parseDomainList((string)($_POST['domains'] ?? ''));
+        $defaultDkim = trim($_POST['dkim_selector'] ?? '') ?: 'default';
+        $groupId = $groupIdOrNull($_POST['group_id'] ?? null);
+        $added = 0;
+        $existing = [];
+        $stmt = $db->prepare("INSERT OR IGNORE INTO domains (domain, dkim_selector, group_id) VALUES (?, ?, ?)");
+        $db->beginTransaction();
+        foreach ($list['domains'] as $domain => $dkim) {
+            $stmt->execute([$domain, $dkim ?? $defaultDkim, $groupId]);
+            if ($stmt->rowCount() > 0) {
+                $added++;
+            } else {
+                $existing[] = $domain;
+            }
+        }
+        $db->commit();
+        setFlash(['added' => $added, 'existing' => $existing, 'invalid' => $list['invalid'], 'start_checks' => $added > 0]);
     } elseif ($action === 'check' && !empty($_POST['id'])) {
         runCheckForDomain($db, (int)$_POST['id']);
     } elseif ($action === 'check_all') {
@@ -85,6 +121,7 @@ if (!empty($ungrouped) && !empty($groups)) {
 }
 $overall = summariseGroup($all);
 $changedCount = count(array_filter($all, fn($d) => $d['status'] === 'changed'));
+$unchecked = array_values(array_filter($all, fn($d) => $d['last_checked'] === null));
 $listedCount = count(array_filter($all, fn($d) => !empty($d['listed'])));
 
 // Filter + sort the table
@@ -185,6 +222,53 @@ function h($v): string
         </select>
         <button class="bg-slate-700 hover:bg-slate-600 text-white px-4 py-2 rounded text-sm font-medium transition">+ Add</button>
     </form>
+
+    <!-- Bulk add -->
+    <details class="bg-slate-800/40 border border-slate-800 rounded-lg">
+        <summary class="cursor-pointer px-3 py-2 text-sm text-slate-300 hover:text-white">Bulk add domains</summary>
+        <form method="POST" class="px-3 pb-3 space-y-2">
+            <input type="hidden" name="action" value="bulk_add">
+            <input type="hidden" name="return_to" value="<?= h($returnTo) ?>">
+            <textarea name="domains" rows="8" required spellcheck="false" autocapitalize="off" aria-label="Domains to add"
+                      placeholder="example.com&#10;example.org, google&#10;https://www.example.net/"
+                      class="w-full bg-slate-800/60 border border-slate-700 rounded px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-blue-500"></textarea>
+            <p class="text-xs text-slate-400">One per line, or separated by commas. To set a DKIM selector for one domain, put it after the domain on the same line.</p>
+            <div class="flex flex-wrap gap-2">
+                <input type="text" name="dkim_selector" placeholder="DKIM selector for the rest (optional)" aria-label="DKIM selector for the rest"
+                       class="flex-1 min-w-[200px] bg-slate-800/60 border border-slate-700 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500">
+                <select name="group_id" aria-label="Group" class="w-40 bg-slate-800/60 border border-slate-700 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500">
+                    <option value="">No group</option>
+                    <?php foreach ($groups as $g): ?>
+                        <option value="<?= $g['id'] ?>" <?= (string)$filter === (string)$g['id'] ? 'selected' : '' ?>><?= h($g['name']) ?></option>
+                    <?php endforeach; ?>
+                </select>
+                <button class="bg-slate-700 hover:bg-slate-600 text-white px-4 py-2 rounded text-sm font-medium transition">+ Add all</button>
+            </div>
+        </form>
+    </details>
+
+    <?php if ($flash): ?>
+    <div class="bg-slate-800/60 border border-slate-700 rounded-lg px-3 py-2 text-sm space-y-1 break-words" role="status">
+        <?php if (isset($flash['added'])): ?>
+            <p class="text-slate-200"><?= $flash['added'] ?> domain<?= $flash['added'] === 1 ? '' : 's' ?> added.</p>
+        <?php endif; ?>
+        <?php if (!empty($flash['existing'])): ?>
+            <p class="text-slate-400">Already on the list, left unchanged: <?= h(implode(', ', $flash['existing'])) ?></p>
+        <?php endif; ?>
+        <?php if (!empty($flash['invalid'])): ?>
+            <p class="text-amber-300">Not a valid domain, skipped: <?= h(implode(', ', $flash['invalid'])) ?></p>
+        <?php endif; ?>
+    </div>
+    <?php endif; ?>
+
+    <?php if (!empty($unchecked)): ?>
+    <div id="first-checks" data-start="<?= !empty($flash['start_checks']) ? '1' : '' ?>"
+         data-domains="<?= h(json_encode(array_map(fn($d) => ['id' => $d['id'], 'domain' => $d['domain']], $unchecked))) ?>"
+         class="flex flex-wrap items-center gap-3 bg-blue-950/40 border border-blue-900 rounded-lg px-3 py-2 text-sm text-blue-200">
+        <span id="first-checks-text" class="flex-1" role="status"><?= count($unchecked) ?> domain<?= count($unchecked) === 1 ? '' : 's' ?> waiting for a first check.</span>
+        <button type="button" id="first-checks-run" class="bg-blue-600 hover:bg-blue-500 text-white text-xs px-3 py-1.5 rounded font-medium">Check now</button>
+    </div>
+    <?php endif; ?>
 
     <!-- Group pills + new group form -->
     <div class="flex flex-wrap items-center gap-2">
@@ -395,5 +479,46 @@ function h($v): string
     </div>
     </div>
 </div>
+<?php if (!empty($unchecked)): ?>
+<script>
+(() => {
+    const box = document.getElementById('first-checks');
+    const text = document.getElementById('first-checks-text');
+    const button = document.getElementById('first-checks-run');
+    const domains = JSON.parse(box.dataset.domains);
+    // Each check makes one rdap.org request, and rdap.org allows 10 every 10 seconds
+    const MIN_GAP_MS = 1200;
+
+    async function run() {
+        button.hidden = true;
+        const failed = [];
+        for (const [i, d] of domains.entries()) {
+            text.textContent = `Checking ${i + 1} of ${domains.length}: ${d.domain}. Keep this page open.`;
+            const gap = new Promise(resolve => setTimeout(resolve, MIN_GAP_MS));
+            try {
+                const res = await fetch('/', {
+                    method: 'POST',
+                    body: new URLSearchParams({action: 'check', id: d.id}),
+                    redirect: 'manual',
+                });
+                // A finished check answers with a redirect; anything else is an error page
+                if (res.type !== 'opaqueredirect') failed.push(d.domain);
+            } catch {
+                failed.push(d.domain);
+            }
+            await gap;
+        }
+        if (failed.length === 0) {
+            location.replace(location.href);
+            return;
+        }
+        text.textContent = `Checks finished. Couldn't check: ${failed.join(', ')}. Reload the page to see the rest.`;
+    }
+
+    button.addEventListener('click', run);
+    if (box.dataset.start) run();
+})();
+</script>
+<?php endif; ?>
 </body>
 </html>
