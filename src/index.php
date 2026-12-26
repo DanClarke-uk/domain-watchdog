@@ -56,6 +56,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     } elseif ($action === 'check' && !empty($_POST['id'])) {
         runCheckForDomain($db, (int)$_POST['id']);
     } elseif ($action === 'check_all') {
+        // Fallback for browsers without JavaScript; normally the page checks domains one request at a time
         foreach ($db->query("SELECT id FROM domains")->fetchAll() as $d) {
             runCheckForDomain($db, (int)$d['id']);
         }
@@ -197,10 +198,10 @@ function h($v): string
                 <span class="text-xs rounded-full px-2.5 py-1 border bg-red-950/60 border-red-800 text-red-300"><span class="font-bold"><?= $listedCount ?></span> blocklisted</span>
             <?php endif; ?>
         </div>
-        <form method="POST">
+        <form method="POST" id="run-all">
             <input type="hidden" name="action" value="check_all">
             <input type="hidden" name="return_to" value="<?= h($returnTo) ?>">
-            <button class="bg-blue-600 hover:bg-blue-500 text-white px-5 py-2 rounded-lg text-sm font-semibold shadow transition">
+            <button class="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white px-5 py-2 rounded-lg text-sm font-semibold shadow transition">
                 ↻ Run All Checks
             </button>
         </form>
@@ -261,12 +262,15 @@ function h($v): string
     </div>
     <?php endif; ?>
 
-    <?php if (!empty($unchecked)): ?>
-    <div id="first-checks" data-start="<?= !empty($flash['start_checks']) ? '1' : '' ?>"
-         data-domains="<?= h(json_encode(array_map(fn($d) => ['id' => $d['id'], 'domain' => $d['domain']], $unchecked))) ?>"
+    <?php if (!empty($all)):
+        $forRunner = fn(array $list) => h(json_encode(array_map(fn($d) => ['id' => $d['id'], 'domain' => $d['domain']], $list)));
+    ?>
+    <!-- Progress of checks started from this page; also offers a first check for new domains -->
+    <div id="checks" data-start="<?= !empty($flash['start_checks']) ? '1' : '' ?>"
+         data-all="<?= $forRunner($all) ?>" data-unchecked="<?= $forRunner($unchecked) ?>" <?= empty($unchecked) ? 'hidden' : '' ?>
          class="flex flex-wrap items-center gap-3 bg-blue-950/40 border border-blue-900 rounded-lg px-3 py-2 text-sm text-blue-200">
-        <span id="first-checks-text" class="flex-1" role="status"><?= count($unchecked) ?> domain<?= count($unchecked) === 1 ? '' : 's' ?> waiting for a first check.</span>
-        <button type="button" id="first-checks-run" class="bg-blue-600 hover:bg-blue-500 text-white text-xs px-3 py-1.5 rounded font-medium">Check now</button>
+        <span id="checks-text" class="flex-1" role="status"><?= count($unchecked) ?> domain<?= count($unchecked) === 1 ? '' : 's' ?> waiting for a first check.</span>
+        <button type="button" id="checks-first" class="bg-blue-600 hover:bg-blue-500 text-white text-xs px-3 py-1.5 rounded font-medium">Check now</button>
     </div>
     <?php endif; ?>
 
@@ -479,18 +483,23 @@ function h($v): string
     </div>
     </div>
 </div>
-<?php if (!empty($unchecked)): ?>
+<?php if (!empty($all)): ?>
 <script>
 (() => {
-    const box = document.getElementById('first-checks');
-    const text = document.getElementById('first-checks-text');
-    const button = document.getElementById('first-checks-run');
-    const domains = JSON.parse(box.dataset.domains);
+    const box = document.getElementById('checks');
+    const text = document.getElementById('checks-text');
+    const firstButton = document.getElementById('checks-first');
+    const runAll = document.getElementById('run-all');
+    const all = JSON.parse(box.dataset.all);
+    const unchecked = JSON.parse(box.dataset.unchecked);
     // Each check makes one rdap.org request, and rdap.org allows 10 every 10 seconds
     const MIN_GAP_MS = 1200;
 
-    async function run() {
-        button.hidden = true;
+    // One request per domain, so a long list can't hit PHP's time limit
+    async function run(domains) {
+        box.hidden = false;
+        firstButton.hidden = true;
+        runAll.querySelector('button').disabled = true;
         const failed = [];
         for (const [i, d] of domains.entries()) {
             text.textContent = `Checking ${i + 1} of ${domains.length}: ${d.domain}. Keep this page open.`;
@@ -512,11 +521,16 @@ function h($v): string
             location.replace(location.href);
             return;
         }
+        runAll.querySelector('button').disabled = false;
         text.textContent = `Checks finished. Couldn't check: ${failed.join(', ')}. Reload the page to see the rest.`;
     }
 
-    button.addEventListener('click', run);
-    if (box.dataset.start) run();
+    firstButton.addEventListener('click', () => run(unchecked));
+    runAll.addEventListener('submit', event => {
+        event.preventDefault();
+        run(all);
+    });
+    if (box.dataset.start) run(unchecked);
 })();
 </script>
 <?php endif; ?>
