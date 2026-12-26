@@ -121,6 +121,12 @@ $badgeStyle = $gradeColors[$audit['grade'] ?? 'F'] ?? $gradeColors['F'];
         </div>
     </div>
 
+    <?php if ($stale = staleParts($latest)): ?>
+    <div class="bg-amber-950/30 border border-amber-900/50 rounded-xl px-4 py-3 text-sm text-amber-300/90">
+        The last check couldn't fetch: <?= htmlspecialchars(implode(', ', $stale)) ?>. Showing the last known values for these.
+    </div>
+    <?php endif; ?>
+
     <!-- Group Assignment -->
     <div class="bg-slate-800/40 border border-slate-800 rounded-xl p-6">
         <h2 class="text-lg font-semibold text-white mb-4">Group</h2>
