@@ -1474,6 +1474,10 @@ function sendMailgunAlert(string $domain, string $report): void
 }
 function runCheckForDomain(PDO $db, int $domainId): void
 {
+    // Give each domain its own time allowance on the web. The command line worker has no limit to begin with.
+    if ((int) ini_get("max_execution_time") > 0) {
+        set_time_limit(120);
+    }
     $stmt = $db->prepare("SELECT * FROM domains WHERE id = ?");
     $stmt->execute([$domainId]);
     $row = $stmt->fetch();
