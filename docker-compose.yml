@@ -1,6 +1,6 @@
 services:
   web:
-    image: php:8.3-apache
+    image: php:apache
     container_name: watchdog_web
     volumes:
       - ./src:/var/www/html
@@ -19,7 +19,7 @@ services:
              apache2-foreground"
     restart: unless-stopped
   worker:
-    image: php:8.3-cli
+    image: php:cli
     container_name: watchdog_worker
     volumes:
       - ./src:/var/www/html
