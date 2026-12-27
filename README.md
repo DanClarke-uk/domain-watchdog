@@ -24,6 +24,12 @@ A lookup that fails (DNS timeout, RDAP rate limit, blocklist not answering) is r
 
 If a site stops answering while the watchdog itself is online, you get a single `[UNREACHABLE]` line instead of one "removed" line per header and certificate field.
 
+## Minimum TLS version
+
+Each check offers the server TLS 1.0, 1.1 and 1.2 one at a time and records which it accepts. A server that still accepts anything older than TLS 1.2 fails the **Minimum TLS Version** check (6 points). To require TLS 1.3 instead, change `MIN_TLS_VERSION` at the top of `src/engine.php`.
+
+If a server starts or stops accepting a version, that raises an alert like any other change. A probe that gets no clear answer keeps the last known value, or shows "Could not verify" and is left out of the score.
+
 ## Reputation checks
 
 Each check queries DNS blocklists for the domain (Spamhaus DBL, SURBL, URIBL) and for its web and mail server IPs (Spamhaus ZEN, SpamCop). A new listing raises an alert like any other change.

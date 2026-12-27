@@ -4,6 +4,12 @@ declare(strict_types=1);
 // Domains scoring below this are flagged as needing attention on the dashboard.
 const LOW_SCORE_THRESHOLD = 60;
 
+// Servers that accept anything older than this fail the "Minimum TLS Version" check. '1.2' or '1.3'.
+const MIN_TLS_VERSION = '1.2';
+
+// Versions probed on every check, whatever the minimum is, with their number in the TLS handshake.
+const PROBED_TLS_VERSIONS = ['1.0' => 0x0301, '1.1' => 0x0302, '1.2' => 0x0303];
+
 // Parts of a snapshot that are fetched independently, so each can fail on its own.
 // path => [label for the report page, [section, field] pairs it covers (null = whole section)]
 const SNAPSHOT_PARTS = [
@@ -21,6 +27,9 @@ const SNAPSHOT_PARTS = [
     'dns.TLS_RPT' => ['TLS reporting', [['dns', 'TLS_RPT']]],
     'dns.BIMI' => ['BIMI', [['dns', 'BIMI']]],
     'ssl' => ['SSL certificate', [['ssl', null]]],
+    'tls.1.0' => ['TLS 1.0 support', [['tls', 'TLS 1.0']]],
+    'tls.1.1' => ['TLS 1.1 support', [['tls', 'TLS 1.1']]],
+    'tls.1.2' => ['TLS 1.2 support', [['tls', 'TLS 1.2']]],
     'registration' => ['Registration expiry', [['registration', null]]],
     'web.http' => ['HTTP response', [['web', 'http_status'], ['web', 'http_redirect']]],
     'web.https' => ['HTTPS response', [['web', 'status_code'], ['web', 'redirect'], ['web', 'headers']]],
@@ -379,6 +388,119 @@ function fetchUrls(array $requests): array
     return $results;
 }
 
+/**
+ * Build a ClientHello offering one TLS version (1.2 or older) with a broad set of ciphers.
+ * Written by hand because current OpenSSL builds may refuse to offer TLS 1.0/1.1 themselves,
+ * which would look the same as the server refusing them.
+ */
+function buildClientHello(string $host, int $version): string
+{
+    $ciphers = pack(
+        'n*',
+        0xC02B, 0xC02F, 0xC02C, 0xC030, 0xCCA9, 0xCCA8, 0x009E, 0x009F,         // ECDHE/DHE GCM and ChaCha20 (1.2 only)
+        0xC023, 0xC027, 0xC024, 0xC028, 0x009C, 0x009D, 0x003C, 0x003D,         // CBC-SHA2 and RSA GCM (1.2 only)
+        0xC009, 0xC013, 0xC00A, 0xC014, 0x0033, 0x0039, 0x002F, 0x0035,         // AES-CBC-SHA (any version)
+        0xC008, 0xC012, 0x0016, 0x000A, 0xC007, 0xC011, 0x0005, 0x0004,         // 3DES and RC4 (any version)
+        0x00FF,                                                                 // secure renegotiation supported
+    );
+    $extension = fn(int $type, string $body): string => pack('nn', $type, strlen($body)) . $body;
+    $list = fn(string $items): string => pack('n', strlen($items)) . $items;
+
+    $extensions = $extension(0, $list("\x00" . $list($host)))                    // server name
+        . $extension(10, $list(pack('n*', 0x001D, 0x0017, 0x0018, 0x0019)))     // X25519, P-256, P-384, P-521
+        . $extension(11, "\x01\x00");                                           // uncompressed points
+    if ($version >= 0x0303) {
+        $extensions .= $extension(13, $list(pack(
+            'n*', 0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0203, 0x0201,
+        )));                                                                    // signature algorithms
+    }
+    $hello = pack('n', $version) . random_bytes(32) . "\x00" . $list($ciphers) . "\x01\x00" . $list($extensions);
+    $handshake = "\x01" . substr(pack('N', strlen($hello)), 1) . $hello;
+    return "\x16\x03\x01" . $list($handshake);
+}
+
+/**
+ * Offer a server exactly one TLS version. Returns 'accepted', 'refused', 'dropped' (it hung up
+ * or sent an unrelated error instead of answering) or 'error' (no connection, or no reply in time).
+ */
+function offerTlsVersion(string $host, int $version, int $port = 443): string
+{
+    $timeout = 4;
+    $socket = @stream_socket_client("tcp://$host:$port", $errno, $errstr, $timeout);
+    if (!$socket) {
+        return 'error';
+    }
+    stream_set_timeout($socket, $timeout);
+    $read = function (int $length) use ($socket): ?string {
+        $data = '';
+        while (strlen($data) < $length) {
+            $chunk = @fread($socket, $length - strlen($data));
+            if ($chunk === false || $chunk === '') {
+                return null;
+            }
+            $data .= $chunk;
+        }
+        return $data;
+    };
+
+    try {
+        if (@fwrite($socket, buildClientHello($host, $version)) === false) {
+            return 'dropped';
+        }
+        // A few warnings may come before the real answer
+        for ($i = 0; $i < 5; $i++) {
+            $header = $read(5);
+            $type = $header === null ? 0 : ord($header[0]);
+            if ($type === 0x16 && ($hello = $read(6)) !== null) {
+                // ServerHello: type, 3 length bytes, then the version the server picked
+                if ($hello[0] !== "\x02") {
+                    return 'dropped';
+                }
+                return unpack('n', $hello, 4)[1] === $version ? 'accepted' : 'refused';
+            }
+            if ($type === 0x15 && ($alert = $read(2)) !== null) {
+                if ($alert[0] === "\x01" && $alert[1] !== "\x00") {
+                    continue;
+                }
+                // handshake_failure, protocol_version, insufficient_security
+                return in_array(ord($alert[1]), [40, 70, 71], true) ? 'refused' : 'dropped';
+            }
+            return stream_get_meta_data($socket)['timed_out'] ? 'error' : 'dropped';
+        }
+        return 'dropped';
+    } finally {
+        fclose($socket);
+    }
+}
+
+/**
+ * Which TLS versions does the server accept? Returns version => 'accepted', 'refused',
+ * or null when that could not be established.
+ */
+function probeTlsVersions(string $host, int $port = 443): array
+{
+    $results = [];
+    foreach (PROBED_TLS_VERSIONS as $name => $version) {
+        $result = offerTlsVersion($host, $version, $port);
+        if ($result === 'dropped' || $result === 'error') {
+            sleep(1);
+            $result = offerTlsVersion($host, $version, $port);
+        }
+        if ($result === 'dropped') {
+            // Some servers (IIS for one) refuse a version by hanging up. Only believe that
+            // if the server still completes a normal connection right afterwards.
+            $context = stream_context_create(['ssl' => ['verify_peer' => false, 'verify_peer_name' => false]]);
+            $control = @stream_socket_client("ssl://$host:$port", $errno, $errstr, 8, STREAM_CLIENT_CONNECT, $context);
+            if ($control) {
+                fclose($control);
+                $result = 'refused';
+            }
+        }
+        $results[$name] = in_array($result, ['accepted', 'refused'], true) ? $result : null;
+    }
+    return $results;
+}
+
 /** Can this server reach the internet at all? Tells "the site is down" apart from "we are offline". */
 function watchdogIsOnline(): bool
 {
@@ -573,6 +695,17 @@ function gatherState(PDO $db, string $domain, string $dkimSelector, int $domainI
         $ssl = ["error" => "SSL Failed: " . ($errstr ?: "no TLS connection on port 443")];
     }
 
+    // Accepted TLS versions. Anything not established is left out and listed as unverified.
+    $tls = [];
+    $probed = isset($ssl["error"]) ? array_fill_keys(array_keys(PROBED_TLS_VERSIONS), null) : probeTlsVersions($domain);
+    foreach ($probed as $version => $result) {
+        if ($result === null) {
+            $unverified[] = "tls.$version";
+        } else {
+            $tls["TLS $version"] = $result;
+        }
+    }
+
     // 3, 4 & 5. Parallel HTTP, HTTPS, security.txt and registration (RDAP) checks
     $headOnly = [CURLOPT_NOBODY => true, CURLOPT_USERAGENT => $ua];
     $responses = fetchUrls([
@@ -662,6 +795,7 @@ function gatherState(PDO $db, string $domain, string $dkimSelector, int $domainI
     return [
         "dns" => $dns,
         "ssl" => $ssl,
+        "tls" => $tls,
         "registration" => $registration,
         "reputation" => $reputation,
         "web" => [
@@ -1019,6 +1153,47 @@ function evaluateDomainHealth(array $state, string $domain = ""): array
             );
         }
     }
+    // Only scored when a snapshot includes the version probes (older snapshots are skipped)
+    if (isset($state["tls"]) && empty($ssl["error"])) {
+        $tooOld = array_filter(
+            array_map("strval", array_keys(PROBED_TLS_VERSIONS)),
+            fn($v) => version_compare($v, MIN_TLS_VERSION, "<"),
+        );
+        $accepted = array_filter($tooOld, fn($v) => ($state["tls"]["TLS $v"] ?? "") === "accepted");
+        $unknown = array_filter($tooOld, fn($v) => !isset($state["tls"]["TLS $v"]));
+        $names = fn(array $versions) => implode(" and ", array_map(fn($v) => "TLS $v", $versions));
+        if (!empty($accepted)) {
+            $addCheck(
+                "SSL / TLS",
+                "Minimum TLS Version",
+                "fail",
+                0,
+                6,
+                "Still accepts " . $names($accepted),
+                "Turn off " . $names($accepted) . " so the server requires TLS " . MIN_TLS_VERSION . " or newer (e.g. ssl_protocols in Nginx, SSLProtocol in Apache, or the minimum TLS version setting at your CDN).",
+            );
+        } elseif (!empty($unknown)) {
+            // Not established: don't penalise, but don't award points either.
+            $addCheck(
+                "SSL / TLS",
+                "Minimum TLS Version",
+                "warn",
+                0,
+                0,
+                "Could not verify " . $names($unknown),
+                "The server did not give a clear answer when offered an older TLS version. This is tried again on the next check.",
+            );
+        } else {
+            $addCheck(
+                "SSL / TLS",
+                "Minimum TLS Version",
+                "pass",
+                6,
+                6,
+                "Requires TLS " . MIN_TLS_VERSION . " or newer",
+            );
+        }
+    }
     // --- DNS INFRASTRUCTURE ---
     $nsCount = count($dns["NS"] ?? []);
     if ($nsCount >= 2) {
@@ -1272,6 +1447,7 @@ function isPartUnknown(array $state, string $part): bool
     return match ($part) {
         "registration" => empty($state["registration"]["expires_at"]),
         "ssl" => empty($state["ssl"]["valid_to"]),
+        "tls.1.0", "tls.1.1", "tls.1.2" => !isset($state["tls"]["TLS " . substr($part, 4)]),
         default => !isset($state[strtok($part, ".")]),
     };
 }
@@ -1399,6 +1575,7 @@ function compareToBaseline(array $baseline, array $current): array
         $current["web"]["http_status"] = $baseline["web"]["http_status"];
     }
     foreach ([&$baseline, &$current] as &$state) {
+        $state["tls"] ??= []; // missing from baselines older than the TLS version check
         unset(
             $state["unverified"],
             $state["ssl"]["error"],
