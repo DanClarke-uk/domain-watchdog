@@ -30,6 +30,12 @@ Each check offers the server TLS 1.0, 1.1 and 1.2 one at a time and records whic
 
 If a server starts or stops accepting a version, that raises an alert like any other change. A probe that gets no clear answer keeps the last known value, or shows "Could not verify" and is left out of the score.
 
+## Cloudflare fix links
+
+When a domain uses Cloudflare's nameservers, checks on its report page that Cloudflare can fix get a **Fix in Cloudflare** link to the right dashboard page for that domain. Links for TLS, redirect, security.txt and header settings only appear when the site is also proxied through Cloudflare, because those settings do nothing for a DNS-only domain. The pages are listed in `CLOUDFLARE_FIXES` at the top of `src/engine.php`.
+
+Monitored subdomains don't get links, as they have no nameservers of their own to identify the Cloudflare domain they belong to.
+
 ## Reputation checks
 
 Each check queries DNS blocklists for the domain (Spamhaus DBL, SURBL, URIBL) and for its web and mail server IPs (Spamhaus ZEN, SpamCop). A new listing raises an alert like any other change.

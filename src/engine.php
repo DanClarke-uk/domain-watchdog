@@ -36,6 +36,29 @@ const SNAPSHOT_PARTS = [
     'web.security_txt' => ['security.txt', [['web', 'security_txt']]],
 ];
 
+// Cloudflare dashboard page that fixes each check: check name => [page, label, needs the proxy].
+// Settings that need the proxy do nothing for a domain that only uses Cloudflare for DNS.
+const CLOUDFLARE_FIXES = [
+    'SPF Record' => ['dns/records', 'DNS records', false],
+    'SPF DNS Lookup Limit' => ['dns/records', 'DNS records', false],
+    'DMARC Policy' => ['dns/records', 'DNS records', false],
+    'DKIM Public Key' => ['dns/records', 'DNS records', false],
+    'MTA-STS Policy' => ['dns/records', 'DNS records', false],
+    'SMTP TLS Reporting' => ['dns/records', 'DNS records', false],
+    'CAA Records' => ['dns/records', 'DNS records', false],
+    'DNSSEC Signing' => ['dns/settings', 'DNSSEC settings', false],
+    'Certificate Validity' => ['ssl-tls/edge-certificates', 'Edge Certificates', true],
+    'TLS Protocol Version' => ['ssl-tls/edge-certificates', 'Minimum TLS Version', true],
+    'Minimum TLS Version' => ['ssl-tls/edge-certificates', 'Minimum TLS Version', true],
+    'HSTS (Strict-Transport-Security)' => ['ssl-tls/edge-certificates', 'HSTS', true],
+    'HTTP → HTTPS Redirect' => ['ssl-tls/edge-certificates', 'Always Use HTTPS', true],
+    'security.txt (RFC 9116)' => ['security/settings', 'security.txt settings', true],
+    'Clickjacking Protection' => ['rules/settings', 'Add security headers', true],
+    'X-Content-Type-Options' => ['rules/settings', 'Add security headers', true],
+    'Content-Security-Policy (CSP)' => ['rules/overview', 'response header rules', true],
+    'Referrer & Permissions Policy' => ['rules/overview', 'response header rules', true],
+];
+
 function getDb(): PDO
 {
     $dataDir = getenv('WATCHDOG_DATA_DIR') ?: '/var/www/data';
@@ -811,6 +834,30 @@ function gatherState(PDO $db, string $domain, string $dkimSelector, int $domainI
     ];
 }
 
+/**
+ * Link to the Cloudflare dashboard page that fixes a check, or null if Cloudflare can't fix it.
+ * The nameservers show the domain is a Cloudflare zone; the server header shows its traffic is proxied
+ * (while HTTPS is down that header is only the last known value, so it isn't relied on).
+ */
+function cloudflareFix(array $state, string $domain, string $check): ?array
+{
+    if ($domain === "" || !isset(CLOUDFLARE_FIXES[$check])) {
+        return null;
+    }
+    [$page, $label, $needsProxy] = CLOUDFLARE_FIXES[$check];
+    $nameservers = implode(" ", array_column($state["dns"]["NS"] ?? [], "target"));
+    $onCloudflare = preg_match('/\.(ns\.cloudflare\.com|foundationdns\.(com|net|org))(\s|$)/i', $nameservers);
+    $proxied = empty($state["ssl"]["error"]) && strtolower($state["web"]["headers"]["server"] ?? "") === "cloudflare";
+    if (!$onCloudflare || ($needsProxy && !$proxied)) {
+        return null;
+    }
+    // Cloudflare fills in :account after sign-in
+    return [
+        "label" => $label,
+        "url" => "https://dash.cloudflare.com/?to=/:account/" . rawurlencode($domain) . "/$page",
+    ];
+}
+
 function evaluateDomainHealth(array $state, string $domain = ""): array
 {
     $checks = [];
@@ -825,7 +872,7 @@ function evaluateDomainHealth(array $state, string $domain = ""): array
         int $maxPoints,
         string $value,
         string $recommendation = "",
-    ) use (&$checks, &$earned, &$max) {
+    ) use (&$checks, &$earned, &$max, $state, $domain) {
         $earned += $points;
         $max += $maxPoints;
         $checks[] = [
@@ -836,6 +883,8 @@ function evaluateDomainHealth(array $state, string $domain = ""): array
             "max_points" => $maxPoints,
             "value" => $value,
             "recommendation" => $recommendation,
+            // Nothing to fix on a pass, or when the result couldn't be verified (0 points available)
+            "fix" => $points < $maxPoints ? cloudflareFix($state, $domain, $name) : null,
         ];
     };
 

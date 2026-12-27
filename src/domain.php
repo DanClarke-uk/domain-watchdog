@@ -222,6 +222,9 @@ $badgeStyle = $gradeColors[$audit['grade'] ?? 'F'] ?? $gradeColors['F'];
                     <?php if (!empty($check['recommendation'])): ?>
                     <div class="text-xs text-amber-300/90 bg-amber-950/30 border border-amber-900/50 rounded px-3 py-2 mt-2">
                         <strong>Recommendation:</strong> <?= htmlspecialchars($check['recommendation']) ?>
+                        <?php if ($check['fix']): ?>
+                        <a href="<?= htmlspecialchars($check['fix']['url']) ?>" target="_blank" rel="noopener noreferrer" class="block w-fit mt-1.5 font-medium text-blue-400 hover:underline">Fix in Cloudflare: <?= htmlspecialchars($check['fix']['label']) ?> &rarr;</a>
+                        <?php endif; ?>
                     </div>
                     <?php endif; ?>
                 </div>
