@@ -70,6 +70,9 @@ foreach ($audit['checks'] ?? [] as $c) {
     $grouped[$c['category'] ?? 'General'][] = $c;
 }
 
+$registration = $latest['registration'] ?? [];
+$age = domainAge($registration['created_at'] ?? null);
+
 $score = max(0, min(100, (float)($audit['score'] ?? 0)));
 $gradeColors = [
     'A' => 'text-emerald-400 border-emerald-500 bg-emerald-950/50',
@@ -99,6 +102,13 @@ $badgeStyle = $gradeColors[$audit['grade'] ?? 'F'] ?? $gradeColors['F'];
                 Group: <a href="/?group=<?= $groupName !== null ? (int)$domain['group_id'] : 'none' ?>" class="text-slate-200 hover:underline"><?= htmlspecialchars($groupName ?? 'Ungrouped') ?></a> &bull;
                 DKIM Selector: <span class="text-slate-200"><?= htmlspecialchars($domain['dkim_selector']) ?></span> &bull;
                 Last Checked: <span class="text-slate-200"><?= htmlspecialchars((string)($domain['last_checked'] ?? 'Never'), ENT_QUOTES, 'UTF-8') ?> UTC</span>
+            </p>
+            <p class="text-xs text-slate-400 mt-1">
+                Domain Age: <span class="text-slate-200"><?= $age ? htmlspecialchars("{$age['text']} (registered {$registration['created_at']})") : 'Unknown' ?></span> &bull;
+                Registrar: <span class="text-slate-200"><?= htmlspecialchars($registration['registrar'] ?? 'Unknown') ?></span>
+                <?php if ($age && $age['days'] < NEW_DOMAIN_DAYS): ?>
+                <span class="ml-1 bg-amber-950 text-amber-400 border border-amber-800 px-2 py-0.5 rounded font-medium">Registered in the last <?= NEW_DOMAIN_DAYS ?> days</span>
+                <?php endif; ?>
             </p>
         </div>
         <div class="flex gap-2">

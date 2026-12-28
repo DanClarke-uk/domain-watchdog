@@ -10,6 +10,13 @@ const MIN_TLS_VERSION = '1.2';
 // Versions probed on every check, whatever the minimum is, with their number in the TLS handshake.
 const PROBED_TLS_VERSIONS = ['1.0' => 0x0301, '1.1' => 0x0302, '1.2' => 0x0303];
 
+// Domains registered more recently than this many days are flagged on their report page (not scored).
+const NEW_DOMAIN_DAYS = 30;
+
+// Asked for registration details only when the registry lookup gives no expiry date. '' turns it off.
+// This path answers any client; https://whois.is/{domain} redirects everything but curl to a web page.
+const WHOIS_FALLBACK_URL = 'https://whois.is/api/text/';
+
 // Parts of a snapshot that are fetched independently, so each can fail on its own.
 // path => [label for the report page, [section, field] pairs it covers (null = whole section)]
 const SNAPSHOT_PARTS = [
@@ -359,8 +366,8 @@ function countSpfLookups(string $domain, int $depth = 0): ?int
 
 /**
  * Fetch several URLs in parallel. $requests is key => [url, curl options].
- * Requests that get no usable answer are retried once; a 429 waits out
- * rdap.org's limit of 10 requests per 10 seconds first.
+ * Requests that get no usable answer are retried once (except the whois.is fallback);
+ * a 429 waits out rdap.org's limit of 10 requests per 10 seconds first.
  * Returns key => ['code', 'redirect', 'body', 'error']; code is 0 if nothing answered.
  */
 function fetchUrls(array $requests): array
@@ -396,7 +403,7 @@ function fetchUrls(array $requests): array
                 'body' => (string) curl_multi_getcontent($ch),
                 'error' => $errno !== CURLE_OK ? (string) curl_strerror($errno) : '',
             ];
-            $retry = $code === 0 || ($key === 'rdap' && ($code === 429 || $code >= 500));
+            $retry = ($code === 0 && $key !== 'whois') || ($key === 'rdap' && ($code === 429 || $code >= 500));
             $rateLimited = $rateLimited || ($retry && $code === 429);
             if (!$retry) {
                 unset($pending[$key]);
@@ -535,6 +542,74 @@ function watchdogIsOnline(): bool
         }
     }
     return false;
+}
+
+/** A date from a lookup response as Y-m-d, or null if it isn't one. */
+function parseLookupDate(mixed $value): ?string
+{
+    $time = is_string($value) && $value !== '' ? strtotime($value) : false;
+    return $time ? date('Y-m-d', $time) : null;
+}
+
+/** Registration details from a registry's RDAP response. Only holds the fields the registry publishes. */
+function parseRdap(string $body): array
+{
+    $rdap = json_decode($body, true);
+    if (!is_array($rdap)) {
+        return [];
+    }
+    $found = [];
+    $fields = ['expiration' => 'expires_at', 'registration' => 'created_at'];
+    foreach (is_array($rdap['events'] ?? null) ? $rdap['events'] : [] as $event) {
+        $field = $fields[is_string($event['eventAction'] ?? null) ? $event['eventAction'] : ''] ?? null;
+        if ($field !== null) {
+            $found[$field] ??= parseLookupDate($event['eventDate'] ?? null);
+        }
+    }
+    foreach (is_array($rdap['entities'] ?? null) ? $rdap['entities'] : [] as $entity) {
+        if (!in_array('registrar', (array) ($entity['roles'] ?? []), true)) {
+            continue;
+        }
+        // jCard: ["vcard", [["fn", {}, "text", "Registrar name"], ...]]
+        $properties = $entity['vcardArray'][1] ?? null;
+        foreach (is_array($properties) ? $properties : [] as $property) {
+            if (($property[0] ?? '') === 'fn' && is_string($property[3] ?? null)) {
+                $found['registrar'] ??= trim($property[3]) ?: null;
+            }
+        }
+    }
+    return array_filter($found);
+}
+
+/**
+ * Registration details from whois.is, or an empty array if it can't help for any reason.
+ * Its answers can be stored copies, so fillGaps() decides whether to trust the expiry date.
+ */
+function whoisFallback(string $domain): array
+{
+    static $unavailable = false; // once it fails, the daily run stops asking instead of waiting on every domain
+    if (WHOIS_FALLBACK_URL === '' || $unavailable) {
+        return [];
+    }
+    $response = fetchUrls(["whois" => [
+        WHOIS_FALLBACK_URL . rawurlencode($domain) . "?format=json",
+        [CURLOPT_USERAGENT => "DomainWatchdog/2.0", CURLOPT_CONNECTTIMEOUT => 4, CURLOPT_TIMEOUT => 10],
+    ]])["whois"];
+    if ($response["code"] === 0 || $response["code"] === 429 || $response["code"] >= 500) {
+        $unavailable = true;
+    }
+    $data = $response["code"] === 200 ? json_decode($response["body"], true) : null;
+    $reg = $data["registration"] ?? null;
+    if (!is_array($reg) || ($reg["registered"] ?? false) !== true || ($data["domain"] ?? null) !== $domain) {
+        return [];
+    }
+    $expiresAt = parseLookupDate($reg["expiresAt"] ?? null);
+    return array_filter([
+        // A past date on a domain that is still registered means the copy is out of date
+        "expires_at" => $expiresAt >= date("Y-m-d") ? $expiresAt : null,
+        "created_at" => parseLookupDate($reg["createdAt"] ?? null),
+        "registrar" => is_string($reg["registrar"] ?? null) ? trim($reg["registrar"]) : null,
+    ]);
 }
 
 /**
@@ -758,25 +833,21 @@ function gatherState(PDO $db, string $domain, string $dkimSelector, int $domainI
         if ($httpsCode === 0) $unverified[] = "web.https";
     }
 
-    $registration = [];
-    if ($responses["rdap"]["code"] === 200) {
-        $rdap = json_decode($responses["rdap"]["body"], true);
-        foreach ($rdap['events'] ?? [] as $ev) {
-            if (($ev['eventAction'] ?? '') === 'expiration' && !empty($ev['eventDate'])) {
-                $expTs = strtotime($ev['eventDate']);
-                if ($expTs) {
-                    $registration = [
-                        'expires_at' => date('Y-m-d', $expTs),
-                        'days_left' => (int) floor(($expTs - time()) / 86400),
-                    ];
-                }
-                break;
-            }
+    $registration = $responses["rdap"]["code"] === 200 ? parseRdap($responses["rdap"]["body"]) : [];
+    // Subdomains have no registration (or nameservers) of their own, so there is nothing to ask about
+    if (empty($registration["expires_at"]) && !empty($dns["NS"])) {
+        $fallback = whoisFallback($domain);
+        $registration += $fallback;
+        if (!empty($fallback["expires_at"])) {
+            $registration["expires_via"] = "whois.is";
         }
+    }
+    if (!empty($registration["expires_at"])) {
+        $registration["days_left"] = (int) floor((strtotime($registration["expires_at"]) - time()) / 86400);
     }
 
     // Registries don't un-publish expiry dates, so a missing one is always a lookup problem
-    if (empty($registration)) {
+    if (empty($registration["expires_at"])) {
         $unverified[] = "registration";
     }
 
@@ -1041,8 +1112,9 @@ function evaluateDomainHealth(array $state, string $domain = ""): array
     $reg = $state["registration"] ?? [];
     if (!empty($reg["expires_at"])) {
         $regDays = $reg["days_left"] ?? 0;
+        $via = isset($reg["expires_via"]) ? ", via {$reg['expires_via']}" : "";
         if ($regDays > 60) {
-            $addCheck("DNS Infrastructure", "Domain Registration", "pass", 6, 6, "Valid ({$regDays} days left, expires {$reg['expires_at']})");
+            $addCheck("DNS Infrastructure", "Domain Registration", "pass", 6, 6, "Valid ({$regDays} days left, expires {$reg['expires_at']}{$via})");
         } elseif ($regDays > 21) {
             $addCheck(
                 "DNS Infrastructure",
@@ -1050,7 +1122,7 @@ function evaluateDomainHealth(array $state, string $domain = ""): array
                 "warn",
                 3,
                 6,
-                "Expiring soon ({$regDays} days left, {$reg['expires_at']})",
+                "Expiring soon ({$regDays} days left, {$reg['expires_at']}{$via})",
                 "Verify auto-renewal is enabled at your domain registrar."
             );
         } else {
@@ -1060,7 +1132,7 @@ function evaluateDomainHealth(array $state, string $domain = ""): array
                 "fail",
                 0,
                 6,
-                "Critical: {$regDays} days left ({$reg['expires_at']})",
+                "Critical: {$regDays} days left ({$reg['expires_at']}{$via})",
                 "Renew your domain registration immediately to prevent domain expiration and hijacking."
             );
         }
@@ -1532,12 +1604,32 @@ function fillGaps(array $current, array $latest, array $baseline): array
         return null;
     };
 
+    // whois.is can be behind the registry, so it only replaces a date from the registry with a later one
+    $registration = $current["registration"];
+    $source = $lastKnown("registration");
+    if (isset($registration["expires_via"]) && $source && !isset($source["registration"]["expires_via"])) {
+        $known = $source["registration"]["expires_at"];
+        if ($known > $registration["expires_at"]) {
+            $current["unverified"][] = "registration";
+        } elseif ($known === $registration["expires_at"]) {
+            unset($current["registration"]["expires_via"]); // confirms what the registry said
+        }
+    }
+
     $marks = [];
     foreach ($current["unverified"] as $part) {
         $source = $lastKnown($part);
         $marks[$part] = $source ? "stale" : "unknown";
         if ($source) {
             $current = copyPart($source, $current, $part);
+        }
+    }
+
+    // Keep the newest creation date and registrar we have, whether or not the expiry date was found
+    foreach (["created_at", "registrar"] as $field) {
+        $value = $registration[$field] ?? $latest["registration"][$field] ?? $baseline["registration"][$field] ?? null;
+        if ($value !== null) {
+            $current["registration"][$field] = $value;
         }
     }
 
@@ -1596,6 +1688,11 @@ function completeBaseline(array $baseline, array $current): array
             unset($baseline["unverified"][$part]);
         }
     }
+    // The registry's own expiry date replaces one that came from whois.is
+    if (isset($baseline["registration"]["expires_via"]) && !isset($current["registration"]["expires_via"])
+        && !isPartUnknown($current, "registration")) {
+        $baseline = copyPart($current, $baseline, "registration");
+    }
     return $baseline;
 }
 
@@ -1623,17 +1720,43 @@ function compareToBaseline(array $baseline, array $current): array
         $diffs[] = "[UNREACHABLE] http: no response on port 80";
         $current["web"]["http_status"] = $baseline["web"]["http_status"];
     }
+    // Dates from whois.is may be out of date, so only the registry's own dates can raise an alert
+    $viaWhois = isset($baseline["registration"]["expires_via"]) || isset($current["registration"]["expires_via"]);
     foreach ([&$baseline, &$current] as &$state) {
+        if ($viaWhois) {
+            unset($state["registration"]);
+        }
         $state["tls"] ??= []; // missing from baselines older than the TLS version check
         unset(
             $state["unverified"],
             $state["ssl"]["error"],
             $state["web"]["https_error"],
             $state["reputation"]["ips_complete"],
+            // Shown on the report page only: missing from older baselines, and worded differently by each source
+            $state["registration"]["created_at"],
+            $state["registration"]["registrar"],
         );
     }
     unset($state);
     return array_merge($diffs, findDifferences($baseline, $current));
+}
+
+/** How long ago a domain was registered: ['days', 'text' like "2 years, 3 months"], or null if unknown. */
+function domainAge(?string $createdAt): ?array
+{
+    $created = $createdAt ? date_create_immutable($createdAt) : false;
+    $now = new DateTimeImmutable();
+    if (!$created || $created > $now) {
+        return null;
+    }
+    $age = $created->diff($now);
+    $parts = [];
+    foreach ($age->y || $age->m ? ["year" => $age->y, "month" => $age->m] : ["day" => $age->d] as $unit => $n) {
+        if ($n > 0) {
+            $parts[] = "$n $unit" . ($n === 1 ? "" : "s");
+        }
+    }
+    return ["days" => $age->days, "text" => implode(", ", $parts) ?: "Less than a day"];
 }
 
 function findDifferences(array $old, array $new, string $path = ""): array

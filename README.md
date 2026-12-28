@@ -24,6 +24,14 @@ A lookup that fails (DNS timeout, RDAP rate limit, blocklist not answering) is r
 
 If a site stops answering while the watchdog itself is online, you get a single `[UNREACHABLE]` line instead of one "removed" line per header and certificate field.
 
+## Domain age and registrar
+
+The report page shows how long ago each domain was registered and who the registrar is, and flags domains registered in the last 30 days (`NEW_DOMAIN_DAYS` in `src/engine.php`). Neither affects the score or raises an alert.
+
+Both come from the same registry (RDAP) lookup as the expiry date. If that lookup gives no expiry date, [whois.is](https://whois.is/developers) is asked instead. Its answers can be stored copies, so an expiry date from it is labelled "via whois.is", never raises an alert, and never replaces a later date from the registry. If whois.is is down, slow or rate limited, the check carries on without it, and the daily run stops asking until the next day.
+
+Only domains whose registry lookup fails are sent to whois.is, and never subdomains, but it is a public service that keeps a history of the domains it looks up. To stop using it, set `WHOIS_FALLBACK_URL` in `src/engine.php` to `''`.
+
 ## Minimum TLS version
 
 Each check offers the server TLS 1.0, 1.1 and 1.2 one at a time and records which it accepts. A server that still accepts anything older than TLS 1.2 fails the **Minimum TLS Version** check (6 points). To require TLS 1.3 instead, change `MIN_TLS_VERSION` at the top of `src/engine.php`.
